@@ -12,7 +12,16 @@ client = anthropic.Anthropic(
     base_url="https://api.deepseek.com/anthropic",
 )
 SESSIONS_DIR = "./sessions"
+SOUL_PATH = "./SOUL.md"
 os.makedirs(SESSIONS_DIR, exist_ok=True)
+
+
+def load_soul():
+    with open(SOUL_PATH, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+SOUL = load_soul()
 
 
 def get_session_path(user_id):
@@ -49,6 +58,7 @@ async def handle_message(update: Update, context) -> None:
     response = client.messages.create(
         model=MODEL,
         max_tokens=4096,
+        system=SOUL,
         thinking={"type": "disabled"},
         messages=messages,
     )
