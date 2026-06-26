@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import subprocess
 import anthropic
@@ -14,7 +15,10 @@ client = anthropic.Anthropic(
 )
 SESSIONS_DIR = "./sessions"
 SOUL_PATH = "./SOUL.md"
+SAFE_COMMANDS = {"ls", "cat", "head", "tail", "wc", "date", "whoami", "echo"}
+DANGEROUS_PATTERNS = [r"\brm\b", r"\bsudo\b", r"\bchmod\b", r"\bcurl.*\|.*sh"]
 os.makedirs(SESSIONS_DIR, exist_ok=True)
+APPROVALS_FILE = "./exec-approvals.json"
 
 
 def load_soul():
@@ -23,6 +27,30 @@ def load_soul():
 
 
 SOUL = load_soul()
+
+
+def load_approvals():
+    if os.path.exists(APPROVALS_FILE):
+        with open(APPROVALS_FILE) as f:
+            return json.load(f)
+    return {"allowed": [], "denied": []}
+
+
+def check_command_safety(command):
+    """Returns 'safe', 'approved', or 'needs_approval'."""
+    base_cmd = command.strip().split()[0] if command.strip() else ""
+    if base_cmd in SAFE_COMMANDS:
+        return "safe"
+
+    approvals = load_approvals()
+    if command in approvals["allowed"]:
+        return "approved"
+
+    for pattern in DANGEROUS_PATTERNS:
+        if re.search(pattern, command):
+            return "needs_approval"
+
+    return "needs_approval"
 
 
 TOOLS = [
@@ -58,8 +86,16 @@ TOOLS = [
 
 def execute_tool(name, input):
     if name == "run_command":
+        cmd = input["command"]
+        safety = check_command_safety(cmd)
+        if safety == "needs_approval":
+            # In a real bot, you'd prompt the user via Telegram
+            # and wait for their response. For simplicity, we log and deny.
+            print(f"  ⚠️  Blocked: {cmd} (needs approval)")
+            return "Permission denied. Command requires approval."
+
         result = subprocess.run(
-            input["command"], shell=True, capture_output=True, text=True, timeout=30
+            cmd, shell=True, capture_output=True, text=True, timeout=30
         )
         return result.stdout + result.stderr
 
