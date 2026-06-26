@@ -12,3 +12,6 @@ wheels/
 # Environment
 .env
 !.env.example
+
+# Runtime data
+sessions
