@@ -10,15 +10,26 @@ client = anthropic.Anthropic(
     api_key=os.environ["DEEPSEEK_API_KEY"],
     base_url="https://api.deepseek.com/anthropic",
 )
+messages = []
 
 
 async def handle_message(update: Update, context) -> None:
+    user_msg = {"role": "user", "content": update.message.text}
+    messages.append(user_msg)
+
     response = client.messages.create(
         model=MODEL,
         max_tokens=1024,
         thinking={"type": "disabled"},
-        messages=[{"role": "user", "content": update.message.text}],
+        messages=messages,
     )
+
+    assistant_msg = {
+        "role": "assistant",
+        "content": response.content[0].text,
+    }
+    messages.append(assistant_msg)
+
     await update.message.reply_text(response.content[0].text)
 
 
