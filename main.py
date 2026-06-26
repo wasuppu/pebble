@@ -1,5 +1,6 @@
 import os
 import json
+import subprocess
 import anthropic
 from telegram import Update
 from telegram.ext import Application, MessageHandler, filters
@@ -24,6 +25,119 @@ def load_soul():
 SOUL = load_soul()
 
 
+TOOLS = [
+    {
+        "name": "run_command",
+        "description": "Run a shell command.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+        },
+    },
+    {
+        "name": "read_file",
+        "description": "Read a file.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "write_file",
+        "description": "Write a file.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["path", "content"],
+        },
+    },
+]
+
+
+def execute_tool(name, input):
+    if name == "run_command":
+        result = subprocess.run(
+            input["command"], shell=True, capture_output=True, text=True, timeout=30
+        )
+        return result.stdout + result.stderr
+
+    elif name == "read_file":
+        with open(input["path"], "r") as f:
+            return f.read()
+
+    elif name == "write_file":
+        with open(input["path"], "w") as f:
+            f.write(input["content"])
+        return f"Wrote to {input['path']}"
+
+    elif name == "web_search":
+        # Simplified - use a real search API in practice
+        return f"Search results for: {input['query']}"
+
+    return f"Unknown tool: {name}"
+
+
+def serialize_content(content):
+    """Convert API response content blocks to JSON-serializable dicts."""
+    serialized = []
+    for block in content:
+        if block.type == "text":
+            serialized.append({"type": "text", "text": block.text})
+        elif block.type == "tool_use":
+            serialized.append(
+                {
+                    "type": "tool_use",
+                    "id": block.id,
+                    "name": block.name,
+                    "input": block.input,
+                }
+            )
+    return serialized
+
+
+def run_agent(messages):
+    """Run one full agent turn (may involve multiple tool calls)."""
+    while True:
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=4096,
+            system=SOUL,
+            thinking={"type": "disabled"},
+            tools=TOOLS,
+            messages=messages,
+        )
+
+        content = serialize_content(response.content)
+        messages.append({"role": "assistant", "content": content})
+
+        # If the AI is done (no tool use), return the text
+        if response.stop_reason == "end_turn":
+            text = ""
+            for block in response.content:
+                if hasattr(block, "text"):
+                    text += block.text
+            return text, messages
+
+        # Process tool calls
+        if response.stop_reason == "tool_use":
+            tool_results = []
+            for block in response.content:
+                if block.type == "tool_use":
+                    print(f"  Tool: {block.name}({json.dumps(block.input)})")
+                    result = execute_tool(block.name, block.input)
+                    tool_results.append(
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": block.id,
+                            "content": str(result),
+                        }
+                    )
+
+            messages.append({"role": "user", "content": tool_results})
+
+
 def get_session_path(user_id):
     return os.path.join(SESSIONS_DIR, f"{user_id}.jsonl")
 
@@ -43,33 +157,22 @@ def append_to_session(user_id, message):
         f.write(json.dumps(message, ensure_ascii=False) + "\n")
 
 
+def save_session(user_id, messages):
+    """Overwrite the session file with the full message list."""
+    with open(get_session_path(user_id), "w") as f:
+        for message in messages:
+            f.write(json.dumps(message) + "\n")
+
+
 async def handle_message(update: Update, context) -> None:
     user_id = str(update.effective_user.id)
-
-    # Load existing conversation
     messages = load_session(user_id)
+    messages.append({"role": "user", "content": update.message.text})
 
-    # Add new user message
-    user_msg = {"role": "user", "content": update.message.text}
-    messages.append(user_msg)
-    append_to_session(user_id, user_msg)
+    text, messages = run_agent(messages)
 
-    # Call the AI with full history
-    response = client.messages.create(
-        model=MODEL,
-        max_tokens=4096,
-        system=SOUL,
-        thinking={"type": "disabled"},
-        messages=messages,
-    )
-
-    assistant_msg = {
-        "role": "assistant",
-        "content": response.content[0].text,
-    }
-    append_to_session(user_id, assistant_msg)
-
-    await update.message.reply_text(response.content[0].text)
+    save_session(user_id, messages)
+    await update.message.reply_text(text)
 
 
 app = Application.builder().token(os.environ["TELEGRAM_BOT_TOKEN"]).build()
