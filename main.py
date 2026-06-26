@@ -36,6 +36,15 @@ def load_approvals():
     return {"allowed": [], "denied": []}
 
 
+def save_approval(command, approved):
+    approvals = load_approvals()
+    key = "allowed" if approved else "denied"
+    if command not in approvals[key]:
+        approvals[key].append(command)
+    with open(APPROVALS_FILE, "w") as f:
+        json.dump(approvals, f, indent=2)
+
+
 def check_command_safety(command):
     """Returns 'safe', 'approved', or 'needs_approval'."""
     base_cmd = command.strip().split()[0] if command.strip() else ""
@@ -84,33 +93,40 @@ TOOLS = [
 ]
 
 
-def execute_tool(name, input):
+def execute_tool(name, tool_input):
     if name == "run_command":
-        cmd = input["command"]
+        cmd = tool_input["command"]
         safety = check_command_safety(cmd)
         if safety == "needs_approval":
-            # In a real bot, you'd prompt the user via Telegram
-            # and wait for their response. For simplicity, we log and deny.
-            print(f"  ⚠️  Blocked: {cmd} (needs approval)")
-            return "Permission denied. Command requires approval."
-
-        result = subprocess.run(
-            cmd, shell=True, capture_output=True, text=True, timeout=30
-        )
-        return result.stdout + result.stderr
+            print(f"\n  ⚠️  Command: {cmd}")
+            confirm = input("  Allow? (y/n): ").strip().lower()
+            if confirm != "y":
+                save_approval(cmd, False)
+                return "Permission denied by user."
+            save_approval(cmd, True)
+        try:
+            result = subprocess.run(
+                cmd, shell=True, capture_output=True, text=True, timeout=30
+            )
+            output = result.stdout + result.stderr
+            return output if output else "(no output)"
+        except subprocess.TimeoutExpired:
+            return "Command timed out after 30 seconds"
+        except Exception as e:
+            return f"Error: {e}"
 
     elif name == "read_file":
-        with open(input["path"], "r") as f:
+        with open(tool_input["path"], "r") as f:
             return f.read()
 
     elif name == "write_file":
-        with open(input["path"], "w") as f:
-            f.write(input["content"])
-        return f"Wrote to {input['path']}"
+        with open(tool_input["path"], "w") as f:
+            f.write(tool_input["content"])
+        return f"Wrote to {tool_input['path']}"
 
     elif name == "web_search":
         # Simplified - use a real search API in practice
-        return f"Search results for: {input['query']}"
+        return f"Search results for: {tool_input['query']}"
 
     return f"Unknown tool: {name}"
 
