@@ -1,0 +1,7 @@
+[project]
+name = "pebble"
+version = "0.1.0"
+description = "A tiny personal AI assistant"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = []
