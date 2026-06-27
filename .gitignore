@@ -14,5 +14,4 @@ wheels/
 !.env.example
 
 # Runtime data
-sessions
-exec-approvals.json
+.pebble/

@@ -1,6 +1,8 @@
 import os
 import re
 import json
+import time
+import schedule
 import subprocess
 import threading
 import anthropic
@@ -15,22 +17,22 @@ client = anthropic.Anthropic(
     api_key=os.environ["DEEPSEEK_API_KEY"],
     base_url="https://api.deepseek.com/anthropic",
 )
-SESSIONS_DIR = "./sessions"
-SOUL_PATH = "./SOUL.md"
-APPROVALS_FILE = "./exec-approvals.json"
-MEMORY_DIR = "./memory"
-SAFE_COMMANDS = {"ls", "cat", "head", "tail", "wc", "date", "whoami", "echo"}
-DANGEROUS_PATTERNS = [r"\brm\b", r"\bsudo\b", r"\bchmod\b", r"\bcurl.*\|.*sh"]
-os.makedirs(SESSIONS_DIR, exist_ok=True)
+
+# ─── Configuration ───
+
+WORKSPACE = os.path.expanduser(".pebble")
+SESSIONS_DIR = os.path.join(WORKSPACE, "sessions")
+MEMORY_DIR = os.path.join(WORKSPACE, "memory")
+APPROVALS_FILE = os.path.join(WORKSPACE, "exec-approvals.json")
+
+# ─── Command Queue ───
+
 session_locks = defaultdict(threading.Lock)
 
+# ─── Permission Controls ───
 
-def load_soul():
-    with open(SOUL_PATH, "r", encoding="utf-8") as f:
-        return f.read()
-
-
-SOUL = load_soul()
+SAFE_COMMANDS = {"ls", "cat", "head", "tail", "wc", "date", "whoami", "echo"}
+DANGEROUS_PATTERNS = [r"\brm\b", r"\bsudo\b", r"\bchmod\b", r"\bcurl.*\|.*sh"]
 
 
 def load_approvals():
@@ -65,6 +67,35 @@ def check_command_safety(command):
 
     return "needs_approval"
 
+
+# ─── Agents ───
+
+AGENTS = {
+    "main": {
+        "name": "Pebble",
+        "soul": (
+            "You are Pebble, a personal AI assistant.\n"
+            "Be genuinely helpful. Skip the pleasantries. Have opinions.\n"
+            "You have tools — use them proactively.\n\n"
+            "## Memory\n"
+            f"Your workspace is {WORKSPACE}.\n"
+            "Use save_memory to store important information across sessions.\n"
+            "Use memory_search at the start of conversations to recall context."
+        ),
+        "session_prefix": "agent:main",
+    },
+    "researcher": {
+        "name": "Scout",
+        "soul": """You are Scout, a research specialist.
+Your job: find information and cite sources. Every claim needs evidence.
+Use tools to gather data. Be thorough but concise.
+Save important findings to memory for other agents to reference.""",
+        "session_prefix": "agent:researcher",
+    },
+}
+
+
+# ─── Tools ───
 
 TOOLS = [
     {
@@ -183,6 +214,9 @@ def execute_tool(name, tool_input):
     return f"Unknown tool: {name}"
 
 
+# ─── Agent Loop ───
+
+
 def serialize_content(content):
     """Convert API response content blocks to JSON-serializable dicts."""
     serialized = []
@@ -201,13 +235,13 @@ def serialize_content(content):
     return serialized
 
 
-def run_agent(messages):
+def run_agent(messages, soul):
     """Run one full agent turn (may involve multiple tool calls)."""
     while True:
         response = client.messages.create(
             model=MODEL,
             max_tokens=4096,
-            system=SOUL,
+            system=soul,
             thinking={"type": "disabled"},
             tools=TOOLS,
             messages=messages,
@@ -242,8 +276,23 @@ def run_agent(messages):
             messages.append({"role": "user", "content": tool_results})
 
 
-def get_session_path(user_id):
-    return os.path.join(SESSIONS_DIR, f"{user_id}.jsonl")
+# ─── Multi-Agent Routing ───
+
+
+def resolve_agent(message_text):
+    """Route messages to the right agent based on prefix commands."""
+    if message_text.startswith("/research "):
+        return "researcher", message_text[len("/research ") :]
+    return "main", message_text
+
+
+# ─── Session Management ───
+
+
+def get_session_path(session_key):
+    os.makedirs(SESSIONS_DIR, exist_ok=True)
+    safe_key = session_key.replace(":", "_").replace("/", "_")
+    return os.path.join(SESSIONS_DIR, f"{safe_key}.jsonl")
 
 
 def load_session(user_id):
@@ -266,6 +315,9 @@ def save_session(user_id, messages):
     with open(get_session_path(user_id), "w") as f:
         for message in messages:
             f.write(json.dumps(message) + "\n")
+
+
+# ─── Compaction ───
 
 
 def estimate_tokens(messages):
@@ -302,19 +354,63 @@ def compact_session(session_key, messages):
     return compacted
 
 
+# ─── Cron / Heartbeats ───
+
+
+def setup_heartbeats():
+    """Configure recurring agent tasks."""
+
+    def morning_briefing():
+        print("\n⏰ Heartbeat: morning briefing")
+        # Use an isolated session key so cron doesn't pollute main chat
+        session_key = "cron:morning-briefing"
+
+        with session_locks[session_key]:
+            messages = load_session(session_key)
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "Good morning! Check today's date and give me a motivational quote.",
+                }
+            )
+
+            response_text, messages = run_agent(messages, AGENTS["main"]["soul"])
+            save_session(session_key, messages)
+
+        print(f"🤖 {response_text}\n")
+        # In production, you'd send this to Telegram/Discord too
+
+    schedule.every().day.at("07:30").do(morning_briefing)
+
+    # Run the scheduler in a background thread
+    def scheduler_loop():
+        while True:
+            schedule.run_pending()
+            time.sleep(60)
+
+    threading.Thread(target=scheduler_loop, daemon=True).start()
+
+
+# Call during startup, before run_polling()
+setup_heartbeats()
+
+
 async def handle_message(update: Update, context) -> None:
     user_id = str(update.effective_user.id)
+    agent_id, message_text = resolve_agent(update.message.text)
+    agent = AGENTS[agent_id]
+    session_key = f"{agent['session_prefix']}:{user_id}"
 
-    with session_locks[user_id]:
-        messages = load_session(user_id)
-        messages = compact_session(user_id, messages)
-        messages.append({"role": "user", "content": update.message.text})
+    with session_locks[session_key]:
+        messages = load_session(session_key)
+        messages = compact_session(session_key, messages)
+        messages.append({"role": "user", "content": message_text})
 
-        text, messages = run_agent(messages)
+        response_text, messages = run_agent(messages, agent["soul"])
 
-        save_session(user_id, messages)
+        save_session(session_key, messages)
 
-    await update.message.reply_text(text)
+    await update.message.reply_text(f"[{agent['name']}] {response_text}")
 
 
 app = Application.builder().token(os.environ["TELEGRAM_BOT_TOKEN"]).build()
