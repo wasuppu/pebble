@@ -2,7 +2,9 @@ import os
 import re
 import json
 import subprocess
+import threading
 import anthropic
+from collections import defaultdict
 from telegram import Update
 from telegram.ext import Application, MessageHandler, filters
 from dotenv import load_dotenv
@@ -20,6 +22,7 @@ MEMORY_DIR = "./memory"
 SAFE_COMMANDS = {"ls", "cat", "head", "tail", "wc", "date", "whoami", "echo"}
 DANGEROUS_PATTERNS = [r"\brm\b", r"\bsudo\b", r"\bchmod\b", r"\bcurl.*\|.*sh"]
 os.makedirs(SESSIONS_DIR, exist_ok=True)
+session_locks = defaultdict(threading.Lock)
 
 
 def load_soul():
@@ -301,13 +304,16 @@ def compact_session(session_key, messages):
 
 async def handle_message(update: Update, context) -> None:
     user_id = str(update.effective_user.id)
-    messages = load_session(user_id)
-    messages = compact_session(user_id, messages)
-    messages.append({"role": "user", "content": update.message.text})
 
-    text, messages = run_agent(messages)
+    with session_locks[user_id]:
+        messages = load_session(user_id)
+        messages = compact_session(user_id, messages)
+        messages.append({"role": "user", "content": update.message.text})
 
-    save_session(user_id, messages)
+        text, messages = run_agent(messages)
+
+        save_session(user_id, messages)
+
     await update.message.reply_text(text)
 
 
