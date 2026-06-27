@@ -216,9 +216,44 @@ def save_session(user_id, messages):
             f.write(json.dumps(message) + "\n")
 
 
+def estimate_tokens(messages):
+    return sum(len(json.dumps(m)) for m in messages) // 4
+
+
+def compact_session(session_key, messages):
+    if estimate_tokens(messages) < 100_000:
+        return messages
+    split = len(messages) // 2
+    old, recent = messages[:split], messages[split:]
+    print("\n  📦 Compacting session history...")
+    summary = client.messages.create(
+        model="claude-sonnet-4-5-20250929",
+        max_tokens=2000,
+        messages=[
+            {
+                "role": "user",
+                "content": (
+                    "Summarize this conversation concisely. Preserve key facts, "
+                    "decisions, and open tasks:\n\n"
+                    f"{json.dumps(old, indent=2)}"
+                ),
+            }
+        ],
+    )
+    compacted = [
+        {
+            "role": "user",
+            "content": f"[Conversation summary]\n{summary.content[0].text}",
+        }
+    ] + recent
+    save_session(session_key, compacted)
+    return compacted
+
+
 async def handle_message(update: Update, context) -> None:
     user_id = str(update.effective_user.id)
     messages = load_session(user_id)
+    messages = compact_session(user_id, messages)
     messages.append({"role": "user", "content": update.message.text})
 
     text, messages = run_agent(messages)
