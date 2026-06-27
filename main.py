@@ -4,9 +4,11 @@ import json
 import time
 import schedule
 import subprocess
+import sys
 import threading
 import anthropic
 from collections import defaultdict
+from datetime import datetime
 from telegram import Update
 from telegram.ext import Application, MessageHandler, filters
 from dotenv import load_dotenv
@@ -391,10 +393,6 @@ def setup_heartbeats():
     threading.Thread(target=scheduler_loop, daemon=True).start()
 
 
-# Call during startup, before run_polling()
-setup_heartbeats()
-
-
 async def handle_message(update: Update, context) -> None:
     user_id = str(update.effective_user.id)
     agent_id, message_text = resolve_agent(update.message.text)
@@ -413,6 +411,75 @@ async def handle_message(update: Update, context) -> None:
     await update.message.reply_text(f"[{agent['name']}] {response_text}")
 
 
-app = Application.builder().token(os.environ["TELEGRAM_BOT_TOKEN"]).build()
-app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-app.run_polling()
+def run_cli():
+    for d in [WORKSPACE, SESSIONS_DIR, MEMORY_DIR]:
+        os.makedirs(d, exist_ok=True)
+
+    setup_heartbeats()
+
+    session_key = "agent:main:repl"
+
+    print("Pebble")
+    print(f"  Agents: {', '.join(a['name'] for a in AGENTS.values())}")
+    print(f"  Workspace: {WORKSPACE}")
+    print("  Commands: /new (reset), /research <query>, /quit")
+
+    while True:
+        try:
+            user_input = input("You: ").strip()
+        except EOFError, KeyboardInterrupt:
+            print("\nGoodbye!")
+            return
+
+        if not user_input:
+            continue
+        if user_input.lower() in ["/quit", "/exit", "/q"]:
+            print("Goodbye!")
+            return
+        if user_input.lower() == "/new":
+            session_key = f"agent:main:repl:{datetime.now().strftime('%Y%m%d%H%M%S')}"
+            print("  Session reset.")
+            continue
+
+        agent_id, message_text = resolve_agent(user_input)
+        agent = AGENTS[agent_id]
+        sk = session_key if agent_id == "main" else f"{agent['session_prefix']}:repl"
+
+        with session_locks[sk]:
+            messages = load_session(sk)
+            messages = compact_session(sk, messages)
+            messages.append({"role": "user", "content": message_text})
+
+            response_text, messages = run_agent(messages, agent["soul"])
+
+            save_session(sk, messages)
+
+        print(f"🤖 [{agent['name']}] {response_text}")
+
+
+def run_gateway():
+    setup_heartbeats()
+    app = Application.builder().token(os.environ["TELEGRAM_BOT_TOKEN"]).build()
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.run_polling()
+
+
+def print_usage():
+    print("Usage: python main.py [cli|gateway]")
+
+
+def main():
+    argv = sys.argv[1:]
+    if len(argv) != 1 or argv[0] not in {"cli", "gateway"}:
+        print_usage()
+        return 1
+
+    if argv[0] == "cli":
+        run_cli()
+    else:
+        run_gateway()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
