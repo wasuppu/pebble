@@ -35,6 +35,7 @@ MAX_TOOL_TURNS = 20
 MAX_TOOL_OUTPUT_CHARS = 12000
 TELEGRAM_MAX_LENGTH = 4096
 TELEGRAM_SEND_RETRIES = 3
+WEB_SEARCH_MAX_RESULTS = 5
 
 # ─── Command Queue ───
 
@@ -98,6 +99,24 @@ def resolve_workspace_path(path):
     if os.path.commonpath([workspace, resolved]) != workspace:
         raise ValueError(f"Path is outside workspace: {path}")
     return resolved
+
+
+def web_search(query, max_results=WEB_SEARCH_MAX_RESULTS):
+    max_results = max(1, min(int(max_results), 10))
+
+    from ddgs import DDGS
+
+    with DDGS() as ddgs:
+        results = list(ddgs.text(query, max_results=max_results))
+
+    lines = []
+    for index, result in enumerate(results, start=1):
+        title = result.get("title", "")
+        url = result.get("href", "")
+        snippet = result.get("body", "")
+        lines.append(f"{index}. {title}\n{url}\n{snippet}")
+
+    return "\n\n".join(lines) if lines else "No search results found."
 
 
 # ─── Agents ───
@@ -181,6 +200,21 @@ TOOLS = [
                 "path": {
                     "type": "string",
                     "description": "Optional workspace-relative directory to search.",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "web_search",
+        "description": "Search the web and return result titles, URLs, and snippets.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "max_results": {
+                    "type": "integer",
+                    "description": "Optional number of results to return, from 1 to 10.",
                 },
             },
             "required": ["query"],
@@ -322,7 +356,20 @@ def execute_tool(name, tool_input):
                 except UnicodeDecodeError:
                     continue
 
-            return truncate_output("\n".join(matches)) if matches else "No matches found."
+            return (
+                truncate_output("\n".join(matches)) if matches else "No matches found."
+            )
+        except Exception as e:
+            return f"Error: {e}"
+
+    elif name == "web_search":
+        try:
+            return truncate_output(
+                web_search(
+                    tool_input["query"],
+                    tool_input.get("max_results", WEB_SEARCH_MAX_RESULTS),
+                )
+            )
         except Exception as e:
             return f"Error: {e}"
 
