@@ -1,3 +1,4 @@
+import asyncio
 import os
 import re
 import json
@@ -10,6 +11,8 @@ import anthropic
 from collections import defaultdict
 from datetime import datetime
 from telegram import Update
+from telegram.constants import ChatAction
+from telegram.error import NetworkError, TimedOut
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 from dotenv import load_dotenv
 
@@ -31,6 +34,7 @@ APPROVALS_FILE = os.path.join(WORKSPACE, "exec-approvals.json")
 MAX_TOOL_TURNS = 20
 MAX_TOOL_OUTPUT_CHARS = 12000
 TELEGRAM_MAX_LENGTH = 4096
+TELEGRAM_SEND_RETRIES = 3
 
 # ─── Command Queue ───
 
@@ -80,6 +84,20 @@ def truncate_output(text):
         return text
     omitted = len(text) - MAX_TOOL_OUTPUT_CHARS
     return f"{text[:MAX_TOOL_OUTPUT_CHARS]}\n\n[truncated {omitted} characters]"
+
+
+def ensure_workspace():
+    for path in [WORKSPACE, SESSIONS_DIR, MEMORY_DIR]:
+        os.makedirs(path, exist_ok=True)
+
+
+def resolve_workspace_path(path):
+    workspace = os.path.abspath(WORKSPACE)
+    candidate = path if os.path.isabs(path) else os.path.join(workspace, path)
+    resolved = os.path.abspath(candidate)
+    if os.path.commonpath([workspace, resolved]) != workspace:
+        raise ValueError(f"Path is outside workspace: {path}")
+    return resolved
 
 
 # ─── Agents ───
@@ -183,8 +201,14 @@ def execute_tool(name, tool_input):
                 return "Permission denied by user."
             save_approval(cmd, True)
         try:
+            ensure_workspace()
             result = subprocess.run(
-                cmd, shell=True, capture_output=True, text=True, timeout=30
+                cmd,
+                shell=True,
+                cwd=WORKSPACE,
+                capture_output=True,
+                text=True,
+                timeout=30,
             )
             output = result.stdout + result.stderr
             return truncate_output(output) if output else "(no output)"
@@ -195,17 +219,19 @@ def execute_tool(name, tool_input):
 
     elif name == "read_file":
         try:
-            with open(tool_input["path"], "r") as f:
+            path = resolve_workspace_path(tool_input["path"])
+            with open(path, "r") as f:
                 return truncate_output(f.read())
         except Exception as e:
             return f"Error: {e}"
 
     elif name == "write_file":
         try:
-            os.makedirs(os.path.dirname(tool_input["path"]) or ".", exist_ok=True)
-            with open(tool_input["path"], "w") as f:
+            path = resolve_workspace_path(tool_input["path"])
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
                 f.write(tool_input["content"])
-            return f"Wrote to {tool_input['path']}"
+            return f"Wrote to {path}"
         except Exception as e:
             return f"Error: {e}"
 
@@ -305,6 +331,26 @@ def run_agent(session_key, user_text, agent):
 def split_telegram_message(text):
     for i in range(0, len(text), TELEGRAM_MAX_LENGTH):
         yield text[i : i + TELEGRAM_MAX_LENGTH]
+
+
+async def reply_text_with_retries(message, text):
+    last_error = None
+    for attempt in range(TELEGRAM_SEND_RETRIES):
+        try:
+            await message.reply_text(text)
+            return
+        except (NetworkError, TimedOut) as e:
+            last_error = e
+            if attempt + 1 == TELEGRAM_SEND_RETRIES:
+                raise
+            await asyncio.sleep(2**attempt)
+    raise last_error
+
+
+async def reply_long_text(message, text):
+    text = text or "(no response)"
+    for chunk in split_telegram_message(text):
+        await reply_text_with_retries(message, chunk)
 
 
 def is_owner(update):
@@ -437,9 +483,11 @@ async def handle_message(update: Update, context) -> None:
     agent = AGENTS[agent_id]
     session_key = f"{agent['session_prefix']}:{user_id}"
 
+    await context.bot.send_chat_action(
+        chat_id=update.effective_chat.id, action=ChatAction.TYPING
+    )
     response_text = run_agent(session_key, message_text, agent)
-    for chunk in split_telegram_message(f"[{agent['name']}] {response_text}"):
-        await update.message.reply_text(chunk)
+    await reply_long_text(update.message, f"[{agent['name']}] {response_text}")
 
 
 async def handle_start(update: Update, context) -> None:
@@ -450,7 +498,7 @@ async def handle_start(update: Update, context) -> None:
         "Pebble is awake.\n\n"
         "Commands:\n"
         "/clear - Reset conversation sessions\n"
-        "/research <query> - Ask the research agent"
+        "/research <query> - Ask the research agent",
     )
 
 
@@ -459,12 +507,15 @@ async def handle_clear(update: Update, context) -> None:
         return
 
     clear_user_sessions(str(update.effective_user.id))
-    await update.message.reply_text("Session cleared. Starting fresh!")
+    await reply_text_with_retries(update.message, "Session cleared. Starting fresh!")
+
+
+async def handle_error(update, context) -> None:
+    print(f"Telegram error: {context.error}")
 
 
 def run_cli():
-    for d in [WORKSPACE, SESSIONS_DIR, MEMORY_DIR]:
-        os.makedirs(d, exist_ok=True)
+    ensure_workspace()
 
     setup_heartbeats()
 
@@ -501,12 +552,14 @@ def run_cli():
 
 
 def run_gateway():
+    ensure_workspace()
     setup_heartbeats()
     app = Application.builder().token(os.environ["TELEGRAM_BOT_TOKEN"]).build()
     app.add_handler(CommandHandler("start", handle_start))
     app.add_handler(CommandHandler("clear", handle_clear))
     app.add_handler(CommandHandler("research", handle_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_error_handler(handle_error)
     app.run_polling()
 
 
