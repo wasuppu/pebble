@@ -158,6 +158,35 @@ TOOLS = [
         },
     },
     {
+        "name": "edit_file",
+        "description": "Edit a file by replacing exact text. By default the old_text must appear exactly once.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "old_text": {"type": "string"},
+                "new_text": {"type": "string"},
+                "replace_all": {"type": "boolean"},
+            },
+            "required": ["path", "old_text", "new_text"],
+        },
+    },
+    {
+        "name": "search_files",
+        "description": "Search files in the workspace for exact text and return matching file paths and line numbers.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "path": {
+                    "type": "string",
+                    "description": "Optional workspace-relative directory to search.",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+    {
         "name": "save_memory",
         "description": "Save important information to long-term memory. Use for user preferences, key facts, and anything worth remembering across sessions.",
         "input_schema": {
@@ -232,6 +261,68 @@ def execute_tool(name, tool_input):
             with open(path, "w") as f:
                 f.write(tool_input["content"])
             return f"Wrote to {path}"
+        except Exception as e:
+            return f"Error: {e}"
+
+    elif name == "edit_file":
+        try:
+            path = resolve_workspace_path(tool_input["path"])
+            with open(path, "r", encoding="utf-8") as f:
+                content = f.read()
+
+            old_text = tool_input["old_text"]
+            new_text = tool_input["new_text"]
+            replace_all = tool_input.get("replace_all", False)
+            matches = content.count(old_text)
+
+            if matches == 0:
+                return "Error: old_text was not found."
+            if matches > 1 and not replace_all:
+                return (
+                    f"Error: old_text appears {matches} times. "
+                    "Set replace_all=true or provide a more specific old_text."
+                )
+
+            count = -1 if replace_all else 1
+            updated = content.replace(old_text, new_text, count)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(updated)
+            return f"Edited {path}: replaced {matches if replace_all else 1} occurrence(s)."
+        except Exception as e:
+            return f"Error: {e}"
+
+    elif name == "search_files":
+        try:
+            query = tool_input["query"]
+            root = resolve_workspace_path(tool_input.get("path", "."))
+            if os.path.isfile(root):
+                files = [root]
+            else:
+                files = []
+                for dirpath, dirnames, filenames in os.walk(root):
+                    dirnames[:] = [
+                        d for d in dirnames if d not in {".git", "__pycache__", ".venv"}
+                    ]
+                    for filename in filenames:
+                        files.append(os.path.join(dirpath, filename))
+
+            matches = []
+            workspace = os.path.abspath(WORKSPACE)
+            for file_path in files:
+                try:
+                    with open(file_path, "r", encoding="utf-8") as f:
+                        for line_number, line in enumerate(f, start=1):
+                            if query in line:
+                                relpath = os.path.relpath(file_path, workspace)
+                                matches.append(
+                                    f"{relpath}:{line_number}: {line.rstrip()}"
+                                )
+                                if len(matches) >= 50:
+                                    return truncate_output("\n".join(matches))
+                except UnicodeDecodeError:
+                    continue
+
+            return truncate_output("\n".join(matches)) if matches else "No matches found."
         except Exception as e:
             return f"Error: {e}"
 
