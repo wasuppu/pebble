@@ -121,6 +121,19 @@ def web_search(query, max_results=WEB_SEARCH_MAX_RESULTS):
     return "\n\n".join(lines) if lines else "No search results found."
 
 
+def search_memory(query):
+    query = query.lower()
+    results = []
+    if os.path.exists(MEMORY_DIR):
+        for fname in os.listdir(MEMORY_DIR):
+            if fname.endswith(".md"):
+                with open(os.path.join(MEMORY_DIR, fname), "r") as f:
+                    content = f.read()
+                if any(word in content.lower() for word in query.split()):
+                    results.append(f"--- {fname} ---\n{content}")
+    return "\n\n".join(results) if results else "No matching memories found."
+
+
 # ─── Agents ───
 
 AGENTS = {
@@ -317,7 +330,9 @@ def execute_tool(name, tool_input):
                 if entry.is_dir():
                     entries.append(f"[dir]  {entry.name}/")
                 else:
-                    entries.append(f"[file] {entry.name} ({entry.stat().st_size} bytes)")
+                    entries.append(
+                        f"[file] {entry.name} ({entry.stat().st_size} bytes)"
+                    )
             return "\n".join(entries) if entries else "(empty directory)"
         except Exception as e:
             return f"Error: {e}"
@@ -418,16 +433,7 @@ def execute_tool(name, tool_input):
         return f"Saved to memory: {tool_input['key']}"
 
     elif name == "memory_search":
-        query = tool_input["query"].lower()
-        results = []
-        if os.path.exists(MEMORY_DIR):
-            for fname in os.listdir(MEMORY_DIR):
-                if fname.endswith(".md"):
-                    with open(os.path.join(MEMORY_DIR, fname), "r") as f:
-                        content = f.read()
-                    if any(word in content.lower() for word in query.split()):
-                        results.append(f"--- {fname} ---\n{content}")
-        return "\n\n".join(results) if results else "No matching memories found."
+        return search_memory(tool_input["query"])
 
     return f"Unknown tool: {name}"
 
@@ -560,6 +566,7 @@ def build_cli_help_text():
 Commands:
   /help                Show this help
   /new                 Start a new CLI session
+  /memory <query>      Search local memory
   /research <query>    Ask the research agent
   /quit, /exit, /q     Exit CLI"""
 
@@ -571,6 +578,7 @@ Commands:
   /start               Show welcome message
   /help                Show this help
   /clear               Reset your conversation sessions
+  /memory <query>      Search local memory
   /research <query>    Ask the research agent"""
 
 
@@ -722,6 +730,18 @@ async def handle_help(update: Update, context) -> None:
     await reply_long_text(update.message, build_gateway_help_text())
 
 
+async def handle_memory(update: Update, context) -> None:
+    if not is_owner(update) or update.message is None:
+        return
+
+    query = update.message.text.split(maxsplit=1)
+    if len(query) == 1:
+        await reply_text_with_retries(update.message, "Usage: /memory <query>")
+        return
+
+    await reply_long_text(update.message, search_memory(query[1]))
+
+
 async def handle_clear(update: Update, context) -> None:
     if not is_owner(update) or update.effective_user is None:
         return
@@ -744,7 +764,7 @@ def run_cli():
     print("Pebble")
     print(f"  Agents: {', '.join(a['name'] for a in AGENTS.values())}")
     print(f"  Workspace: {WORKSPACE}")
-    print("  Commands: /help, /new, /research <query>, /quit")
+    print("  Commands: /help, /memory <query>, /new, /research <query>, /quit")
 
     while True:
         try:
@@ -757,6 +777,12 @@ def run_cli():
             continue
         if user_input.lower() == "/help":
             print(build_cli_help_text())
+            continue
+        if user_input.lower() == "/memory":
+            print("Usage: /memory <query>")
+            continue
+        if user_input.lower().startswith("/memory "):
+            print(search_memory(user_input.split(maxsplit=1)[1]))
             continue
         if user_input.lower() in ["/quit", "/exit", "/q"]:
             print("Goodbye!")
@@ -780,6 +806,7 @@ def run_gateway():
     app = Application.builder().token(os.environ["TELEGRAM_BOT_TOKEN"]).build()
     app.add_handler(CommandHandler("start", handle_start))
     app.add_handler(CommandHandler("help", handle_help))
+    app.add_handler(CommandHandler("memory", handle_memory))
     app.add_handler(CommandHandler("clear", handle_clear))
     app.add_handler(CommandHandler("research", handle_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
