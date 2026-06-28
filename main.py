@@ -170,6 +170,19 @@ TOOLS = [
         },
     },
     {
+        "name": "list_dir",
+        "description": "List files and directories in a workspace directory.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Optional workspace-relative directory to list.",
+                },
+            },
+        },
+    },
+    {
         "name": "write_file",
         "description": "Write a file.",
         "input_schema": {
@@ -287,6 +300,25 @@ def execute_tool(name, tool_input):
             path = resolve_workspace_path(tool_input["path"])
             with open(path, "r") as f:
                 return truncate_output(f.read())
+        except Exception as e:
+            return f"Error: {e}"
+
+    elif name == "list_dir":
+        try:
+            ensure_workspace()
+            path = resolve_workspace_path(tool_input.get("path", "."))
+            if not os.path.isdir(path):
+                return f"Error: Not a directory: {tool_input.get('path', '.')}"
+
+            entries = []
+            for entry in sorted(
+                os.scandir(path), key=lambda e: (not e.is_dir(), e.name.lower())
+            ):
+                if entry.is_dir():
+                    entries.append(f"[dir]  {entry.name}/")
+                else:
+                    entries.append(f"[file] {entry.name} ({entry.stat().st_size} bytes)")
+            return "\n".join(entries) if entries else "(empty directory)"
         except Exception as e:
             return f"Error: {e}"
 
