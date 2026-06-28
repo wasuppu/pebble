@@ -344,11 +344,14 @@ def execute_tool(name, tool_input):
             matches = content.count(old_text)
 
             if matches == 0:
-                return "Error: old_text was not found."
+                return (
+                    f"Error editing {tool_input['path']}: old_text matched 0 times. "
+                    "Re-read the file and retry with exact current text."
+                )
             if matches > 1 and not replace_all:
                 return (
-                    f"Error: old_text appears {matches} times. "
-                    "Set replace_all=true or provide a more specific old_text."
+                    f"Error editing {tool_input['path']}: old_text matched {matches} times. "
+                    "Use a more specific old_text or set replace_all=true."
                 )
 
             count = -1 if replace_all else 1
