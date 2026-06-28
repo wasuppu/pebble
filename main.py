@@ -32,6 +32,7 @@ client = anthropic.Anthropic(
 WORKSPACE = os.path.expanduser(".pebble")
 SESSIONS_DIR = os.path.join(WORKSPACE, "sessions")
 MEMORY_DIR = os.path.join(WORKSPACE, "memory")
+CONVERSATIONS_DIR = os.path.join(WORKSPACE, "conversations")
 APPROVALS_FILE = os.path.join(WORKSPACE, "exec-approvals.json")
 MAX_TOOL_TURNS = 20
 MAX_TOOL_OUTPUT_CHARS = 12000
@@ -94,7 +95,7 @@ def truncate_output(text):
 
 
 def ensure_workspace():
-    for path in [WORKSPACE, SESSIONS_DIR, MEMORY_DIR]:
+    for path in [WORKSPACE, SESSIONS_DIR, MEMORY_DIR, CONVERSATIONS_DIR]:
         os.makedirs(path, exist_ok=True)
 
 
@@ -155,6 +156,30 @@ def list_sessions():
         )
 
     return "\n".join(rows) if rows else "No sessions found."
+
+
+def get_conversation_archive_path(now=None):
+    ensure_workspace()
+    now = now or datetime.now(ZoneInfo(LOCAL_TIMEZONE))
+    return os.path.join(CONVERSATIONS_DIR, f"{now.strftime('%Y-%m-%d')}.md")
+
+
+def append_conversation_archive(
+    source, session_key, user_text, agent_name, response_text, now=None
+):
+    now = now or datetime.now(ZoneInfo(LOCAL_TIMEZONE))
+    path = get_conversation_archive_path(now)
+    timestamp = now.strftime("%Y-%m-%d %H:%M:%S %Z")
+    entry = (
+        f"\n---\n\n"
+        f"### {timestamp} | {source} | {agent_name}\n\n"
+        f"Session: `{session_key}`\n\n"
+        f"**User**\n\n{user_text.strip() or '(empty)'}\n\n"
+        f"**{agent_name}**\n\n{(response_text or '(no response)').strip()}\n"
+    )
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(entry)
+    return path
 
 
 # ─── Agents ───
@@ -780,7 +805,8 @@ async def handle_message(update: Update, context) -> None:
         return
 
     user_id = str(update.effective_user.id)
-    agent_id, message_text = resolve_agent(update.message.text)
+    original_text = update.message.text
+    agent_id, message_text = resolve_agent(original_text)
     agent = AGENTS[agent_id]
     if agent_id == "main":
         session_key = gateway_main_sessions.get(
@@ -793,6 +819,9 @@ async def handle_message(update: Update, context) -> None:
         chat_id=update.effective_chat.id, action=ChatAction.TYPING
     )
     response_text = run_agent(session_key, message_text, agent)
+    append_conversation_archive(
+        "gateway:telegram", session_key, original_text, agent["name"], response_text
+    )
     await reply_long_text(update.message, f"[{agent['name']}] {response_text}")
 
 
@@ -938,6 +967,7 @@ def run_cli():
         sk = session_key if agent_id == "main" else f"{agent['session_prefix']}:repl"
 
         response_text = run_agent(sk, message_text, agent)
+        append_conversation_archive("cli", sk, user_input, agent["name"], response_text)
         print(f"🤖 [{agent['name']}] {response_text}")
 
 
