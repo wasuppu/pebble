@@ -127,7 +127,7 @@ def search_memory(query):
     if os.path.exists(MEMORY_DIR):
         for fname in os.listdir(MEMORY_DIR):
             if fname.endswith(".md"):
-                with open(os.path.join(MEMORY_DIR, fname), "r") as f:
+                with open(os.path.join(MEMORY_DIR, fname), "r", encoding="utf-8") as f:
                     content = f.read()
                 if any(word in content.lower() for word in query.split()):
                     results.append(f"--- {fname} ---\n{content}")
@@ -428,7 +428,7 @@ def execute_tool(name, tool_input):
     elif name == "save_memory":
         os.makedirs(MEMORY_DIR, exist_ok=True)
         filepath = os.path.join(MEMORY_DIR, f"{tool_input['key']}.md")
-        with open(filepath, "w") as f:
+        with open(filepath, "w", encoding="utf-8") as f:
             f.write(tool_input["content"])
         return f"Saved to memory: {tool_input['key']}"
 
@@ -513,7 +513,10 @@ def run_agent(session_key, user_text, agent):
                 tool_results = []
                 for block in response.content:
                     if block.type == "tool_use":
-                        print(f"  Tool: {block.name}({json.dumps(block.input)})")
+                        print(
+                            f"  Tool: {block.name}("
+                            f"{json.dumps(block.input, ensure_ascii=False)})"
+                        )
                         result = execute_tool(block.name, block.input)
                         tool_results.append(
                             {
@@ -618,9 +621,9 @@ def append_to_session(user_id, message):
 
 def save_session(user_id, messages):
     """Overwrite the session file with the full message list."""
-    with open(get_session_path(user_id), "w") as f:
+    with open(get_session_path(user_id), "w", encoding="utf-8") as f:
         for message in messages:
-            f.write(json.dumps(message) + "\n")
+            f.write(json.dumps(message, ensure_ascii=False) + "\n")
 
 
 def clear_user_sessions(user_id):
@@ -634,7 +637,7 @@ def clear_user_sessions(user_id):
 
 
 def estimate_tokens(messages):
-    return sum(len(json.dumps(m)) for m in messages) // 4
+    return sum(len(json.dumps(m, ensure_ascii=False)) for m in messages) // 4
 
 
 def compact_session(session_key, messages):
@@ -652,7 +655,7 @@ def compact_session(session_key, messages):
                 "content": (
                     "Summarize this conversation concisely. Preserve key facts, "
                     "decisions, and open tasks:\n\n"
-                    f"{json.dumps(old, indent=2)}"
+                    f"{json.dumps(old, indent=2, ensure_ascii=False)}"
                 ),
             }
         ],
