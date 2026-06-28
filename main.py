@@ -29,6 +29,7 @@ SESSIONS_DIR = os.path.join(WORKSPACE, "sessions")
 MEMORY_DIR = os.path.join(WORKSPACE, "memory")
 APPROVALS_FILE = os.path.join(WORKSPACE, "exec-approvals.json")
 MAX_TOOL_TURNS = 20
+MAX_TOOL_OUTPUT_CHARS = 12000
 TELEGRAM_MAX_LENGTH = 4096
 
 # ─── Command Queue ───
@@ -72,6 +73,13 @@ def check_command_safety(command):
             return "needs_approval"
 
     return "needs_approval"
+
+
+def truncate_output(text):
+    if len(text) <= MAX_TOOL_OUTPUT_CHARS:
+        return text
+    omitted = len(text) - MAX_TOOL_OUTPUT_CHARS
+    return f"{text[:MAX_TOOL_OUTPUT_CHARS]}\n\n[truncated {omitted} characters]"
 
 
 # ─── Agents ───
@@ -179,24 +187,27 @@ def execute_tool(name, tool_input):
                 cmd, shell=True, capture_output=True, text=True, timeout=30
             )
             output = result.stdout + result.stderr
-            return output if output else "(no output)"
+            return truncate_output(output) if output else "(no output)"
         except subprocess.TimeoutExpired:
             return "Command timed out after 30 seconds"
         except Exception as e:
             return f"Error: {e}"
 
     elif name == "read_file":
-        with open(tool_input["path"], "r") as f:
-            return f.read()
+        try:
+            with open(tool_input["path"], "r") as f:
+                return truncate_output(f.read())
+        except Exception as e:
+            return f"Error: {e}"
 
     elif name == "write_file":
-        with open(tool_input["path"], "w") as f:
-            f.write(tool_input["content"])
-        return f"Wrote to {tool_input['path']}"
-
-    elif name == "web_search":
-        # Simplified - use a real search API in practice
-        return f"Search results for: {tool_input['query']}"
+        try:
+            os.makedirs(os.path.dirname(tool_input["path"]) or ".", exist_ok=True)
+            with open(tool_input["path"], "w") as f:
+                f.write(tool_input["content"])
+            return f"Wrote to {tool_input['path']}"
+        except Exception as e:
+            return f"Error: {e}"
 
     elif name == "save_memory":
         os.makedirs(MEMORY_DIR, exist_ok=True)
