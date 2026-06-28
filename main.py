@@ -519,6 +519,26 @@ def is_owner(update):
     )
 
 
+def build_cli_help_text():
+    return """Pebble
+
+Commands:
+  /help                Show this help
+  /new                 Start a new CLI session
+  /research <query>    Ask the research agent
+  /quit, /exit, /q     Exit CLI"""
+
+
+def build_gateway_help_text():
+    return """Pebble
+
+Commands:
+  /start               Show welcome message
+  /help                Show this help
+  /clear               Reset your conversation sessions
+  /research <query>    Ask the research agent"""
+
+
 # ─── Multi-Agent Routing ───
 
 
@@ -654,12 +674,17 @@ async def handle_start(update: Update, context) -> None:
     if not is_owner(update):
         return
 
-    await update.message.reply_text(
-        "Pebble is awake.\n\n"
-        "Commands:\n"
-        "/clear - Reset conversation sessions\n"
-        "/research <query> - Ask the research agent",
+    await reply_text_with_retries(
+        update.message,
+        "Pebble is awake.\n\nUse /help to see available commands.",
     )
+
+
+async def handle_help(update: Update, context) -> None:
+    if not is_owner(update) or update.message is None:
+        return
+
+    await reply_long_text(update.message, build_gateway_help_text())
 
 
 async def handle_clear(update: Update, context) -> None:
@@ -684,7 +709,7 @@ def run_cli():
     print("Pebble")
     print(f"  Agents: {', '.join(a['name'] for a in AGENTS.values())}")
     print(f"  Workspace: {WORKSPACE}")
-    print("  Commands: /new (reset), /research <query>, /quit")
+    print("  Commands: /help, /new, /research <query>, /quit")
 
     while True:
         try:
@@ -694,6 +719,9 @@ def run_cli():
             return
 
         if not user_input:
+            continue
+        if user_input.lower() == "/help":
+            print(build_cli_help_text())
             continue
         if user_input.lower() in ["/quit", "/exit", "/q"]:
             print("Goodbye!")
@@ -716,6 +744,7 @@ def run_gateway():
     setup_heartbeats()
     app = Application.builder().token(os.environ["TELEGRAM_BOT_TOKEN"]).build()
     app.add_handler(CommandHandler("start", handle_start))
+    app.add_handler(CommandHandler("help", handle_help))
     app.add_handler(CommandHandler("clear", handle_clear))
     app.add_handler(CommandHandler("research", handle_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
