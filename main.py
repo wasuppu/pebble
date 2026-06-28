@@ -134,6 +134,25 @@ def search_memory(query):
     return "\n\n".join(results) if results else "No matching memories found."
 
 
+def list_sessions():
+    if not os.path.isdir(SESSIONS_DIR):
+        return "No sessions found."
+
+    rows = []
+    timezone = ZoneInfo(LOCAL_TIMEZONE)
+    for entry in sorted(os.scandir(SESSIONS_DIR), key=lambda e: e.name.lower()):
+        if not entry.is_file() or not entry.name.endswith(".jsonl"):
+            continue
+        stat = entry.stat()
+        modified = datetime.fromtimestamp(stat.st_mtime, timezone)
+        rows.append(
+            f"{entry.name} | {stat.st_size} bytes | "
+            f"{modified.strftime('%Y-%m-%d %H:%M:%S %Z')}"
+        )
+
+    return "\n".join(rows) if rows else "No sessions found."
+
+
 # ─── Agents ───
 
 AGENTS = {
@@ -569,6 +588,7 @@ def build_cli_help_text():
 Commands:
   /help                Show this help
   /new                 Start a new CLI session
+  /sessions            List local sessions
   /memory <query>      Search local memory
   /research <query>    Ask the research agent
   /quit, /exit, /q     Exit CLI"""
@@ -581,6 +601,7 @@ Commands:
   /start               Show welcome message
   /help                Show this help
   /clear               Reset your conversation sessions
+  /sessions            List local sessions
   /memory <query>      Search local memory
   /research <query>    Ask the research agent"""
 
@@ -745,6 +766,13 @@ async def handle_memory(update: Update, context) -> None:
     await reply_long_text(update.message, search_memory(query[1]))
 
 
+async def handle_sessions(update: Update, context) -> None:
+    if not is_owner(update) or update.message is None:
+        return
+
+    await reply_long_text(update.message, list_sessions())
+
+
 async def handle_clear(update: Update, context) -> None:
     if not is_owner(update) or update.effective_user is None:
         return
@@ -767,7 +795,10 @@ def run_cli():
     print("Pebble")
     print(f"  Agents: {', '.join(a['name'] for a in AGENTS.values())}")
     print(f"  Workspace: {WORKSPACE}")
-    print("  Commands: /help, /memory <query>, /new, /research <query>, /quit")
+    print(
+        "  Commands: /help, /memory <query>, /sessions, "
+        "/new, /research <query>, /quit"
+    )
 
     while True:
         try:
@@ -786,6 +817,9 @@ def run_cli():
             continue
         if user_input.lower().startswith("/memory "):
             print(search_memory(user_input.split(maxsplit=1)[1]))
+            continue
+        if user_input.lower() == "/sessions":
+            print(list_sessions())
             continue
         if user_input.lower() in ["/quit", "/exit", "/q"]:
             print("Goodbye!")
@@ -810,6 +844,7 @@ def run_gateway():
     app.add_handler(CommandHandler("start", handle_start))
     app.add_handler(CommandHandler("help", handle_help))
     app.add_handler(CommandHandler("memory", handle_memory))
+    app.add_handler(CommandHandler("sessions", handle_sessions))
     app.add_handler(CommandHandler("clear", handle_clear))
     app.add_handler(CommandHandler("research", handle_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
