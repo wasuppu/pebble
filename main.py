@@ -10,11 +10,13 @@ import anthropic
 from collections import defaultdict
 from datetime import datetime
 from telegram import Update
-from telegram.ext import Application, MessageHandler, filters
+from telegram.ext import Application, CommandHandler, MessageHandler, filters
 from dotenv import load_dotenv
 
 load_dotenv()
 MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash")
+OWNER_ID = os.getenv("TELEGRAM_OWNER_ID")
+OWNER_ID = int(OWNER_ID) if OWNER_ID else None
 client = anthropic.Anthropic(
     api_key=os.environ["DEEPSEEK_API_KEY"],
     base_url="https://api.deepseek.com/anthropic",
@@ -294,6 +296,12 @@ def split_telegram_message(text):
         yield text[i : i + TELEGRAM_MAX_LENGTH]
 
 
+def is_owner(update):
+    return OWNER_ID is None or (
+        update.effective_user is not None and update.effective_user.id == OWNER_ID
+    )
+
+
 # ─── Multi-Agent Routing ───
 
 
@@ -333,6 +341,13 @@ def save_session(user_id, messages):
     with open(get_session_path(user_id), "w") as f:
         for message in messages:
             f.write(json.dumps(message) + "\n")
+
+
+def clear_user_sessions(user_id):
+    for agent in AGENTS.values():
+        path = get_session_path(f"{agent['session_prefix']}:{user_id}")
+        if os.path.exists(path):
+            os.remove(path)
 
 
 # ─── Compaction ───
@@ -403,6 +418,9 @@ def setup_heartbeats():
 
 
 async def handle_message(update: Update, context) -> None:
+    if not is_owner(update) or not update.message or not update.message.text:
+        return
+
     user_id = str(update.effective_user.id)
     agent_id, message_text = resolve_agent(update.message.text)
     agent = AGENTS[agent_id]
@@ -411,6 +429,26 @@ async def handle_message(update: Update, context) -> None:
     response_text = run_agent(session_key, message_text, agent)
     for chunk in split_telegram_message(f"[{agent['name']}] {response_text}"):
         await update.message.reply_text(chunk)
+
+
+async def handle_start(update: Update, context) -> None:
+    if not is_owner(update):
+        return
+
+    await update.message.reply_text(
+        "Pebble is awake.\n\n"
+        "Commands:\n"
+        "/clear - Reset conversation sessions\n"
+        "/research <query> - Ask the research agent"
+    )
+
+
+async def handle_clear(update: Update, context) -> None:
+    if not is_owner(update) or update.effective_user is None:
+        return
+
+    clear_user_sessions(str(update.effective_user.id))
+    await update.message.reply_text("Session cleared. Starting fresh!")
 
 
 def run_cli():
@@ -429,7 +467,7 @@ def run_cli():
     while True:
         try:
             user_input = input("You: ").strip()
-        except (EOFError, KeyboardInterrupt):
+        except EOFError, KeyboardInterrupt:
             print("\nGoodbye!")
             return
 
@@ -454,6 +492,9 @@ def run_cli():
 def run_gateway():
     setup_heartbeats()
     app = Application.builder().token(os.environ["TELEGRAM_BOT_TOKEN"]).build()
+    app.add_handler(CommandHandler("start", handle_start))
+    app.add_handler(CommandHandler("clear", handle_clear))
+    app.add_handler(CommandHandler("research", handle_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.run_polling()
 
