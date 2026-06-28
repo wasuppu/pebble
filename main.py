@@ -42,6 +42,7 @@ WEB_SEARCH_MAX_RESULTS = 5
 # ─── Command Queue ───
 
 session_locks = defaultdict(threading.Lock)
+gateway_main_sessions = {}
 
 # ─── Permission Controls ───
 
@@ -587,7 +588,8 @@ def build_cli_help_text():
 
 Commands:
   /help                Show this help
-  /new                 Start a new CLI session
+  /new                 Start a new session
+  /clear               Clear current session
   /sessions            List local sessions
   /memory <query>      Search local memory
   /research <query>    Ask the research agent
@@ -600,7 +602,8 @@ def build_gateway_help_text():
 Commands:
   /start               Show welcome message
   /help                Show this help
-  /clear               Reset your conversation sessions
+  /new                 Start a new session
+  /clear               Clear current session
   /sessions            List local sessions
   /memory <query>      Search local memory
   /research <query>    Ask the research agent"""
@@ -625,6 +628,15 @@ def get_session_path(session_key):
     return os.path.join(SESSIONS_DIR, f"{safe_key}.jsonl")
 
 
+def default_main_session_key(peer_id):
+    return f"{AGENTS['main']['session_prefix']}:{peer_id}"
+
+
+def new_main_session_key(peer_id):
+    timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    return f"{default_main_session_key(peer_id)}:{timestamp}"
+
+
 def load_session(user_id):
     """Load conversation history from disk."""
     path = get_session_path(user_id)
@@ -647,11 +659,12 @@ def save_session(user_id, messages):
             f.write(json.dumps(message, ensure_ascii=False) + "\n")
 
 
-def clear_user_sessions(user_id):
-    for agent in AGENTS.values():
-        path = get_session_path(f"{agent['session_prefix']}:{user_id}")
-        if os.path.exists(path):
-            os.remove(path)
+def clear_session(session_key):
+    path = get_session_path(session_key)
+    if os.path.exists(path):
+        os.remove(path)
+        return True
+    return False
 
 
 # ─── Compaction ───
@@ -728,7 +741,12 @@ async def handle_message(update: Update, context) -> None:
     user_id = str(update.effective_user.id)
     agent_id, message_text = resolve_agent(update.message.text)
     agent = AGENTS[agent_id]
-    session_key = f"{agent['session_prefix']}:{user_id}"
+    if agent_id == "main":
+        session_key = gateway_main_sessions.get(
+            user_id, default_main_session_key(user_id)
+        )
+    else:
+        session_key = f"{agent['session_prefix']}:{user_id}"
 
     await context.bot.send_chat_action(
         chat_id=update.effective_chat.id, action=ChatAction.TYPING
@@ -773,11 +791,22 @@ async def handle_sessions(update: Update, context) -> None:
     await reply_long_text(update.message, list_sessions())
 
 
-async def handle_clear(update: Update, context) -> None:
-    if not is_owner(update) or update.effective_user is None:
+async def handle_new(update: Update, context) -> None:
+    if not is_owner(update) or update.effective_user is None or update.message is None:
         return
 
-    clear_user_sessions(str(update.effective_user.id))
+    user_id = str(update.effective_user.id)
+    gateway_main_sessions[user_id] = new_main_session_key(user_id)
+    await reply_text_with_retries(update.message, "Started a new session.")
+
+
+async def handle_clear(update: Update, context) -> None:
+    if not is_owner(update) or update.effective_user is None or update.message is None:
+        return
+
+    user_id = str(update.effective_user.id)
+    session_key = gateway_main_sessions.get(user_id, default_main_session_key(user_id))
+    clear_session(session_key)
     await reply_text_with_retries(update.message, "Session cleared. Starting fresh!")
 
 
@@ -797,7 +826,7 @@ def run_cli():
     print(f"  Workspace: {WORKSPACE}")
     print(
         "  Commands: /help, /memory <query>, /sessions, "
-        "/new, /research <query>, /quit"
+        "/new, /clear, /research <query>, /quit"
     )
 
     while True:
@@ -825,8 +854,12 @@ def run_cli():
             print("Goodbye!")
             return
         if user_input.lower() == "/new":
-            session_key = f"agent:main:repl:{datetime.now().strftime('%Y%m%d%H%M%S')}"
-            print("  Session reset.")
+            session_key = new_main_session_key("repl")
+            print("  Started a new session.")
+            continue
+        if user_input.lower() == "/clear":
+            clear_session(session_key)
+            print("  Session cleared. Starting fresh!")
             continue
 
         agent_id, message_text = resolve_agent(user_input)
@@ -845,6 +878,7 @@ def run_gateway():
     app.add_handler(CommandHandler("help", handle_help))
     app.add_handler(CommandHandler("memory", handle_memory))
     app.add_handler(CommandHandler("sessions", handle_sessions))
+    app.add_handler(CommandHandler("new", handle_new))
     app.add_handler(CommandHandler("clear", handle_clear))
     app.add_handler(CommandHandler("research", handle_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
