@@ -38,6 +38,8 @@ MAX_TOOL_OUTPUT_CHARS = 12000
 TELEGRAM_MAX_LENGTH = 4096
 TELEGRAM_SEND_RETRIES = 3
 WEB_SEARCH_MAX_RESULTS = 5
+heartbeats_started = False
+heartbeats_lock = threading.Lock()
 
 # ─── Command Queue ───
 
@@ -707,23 +709,38 @@ def compact_session(session_key, messages):
 # ─── Cron / Heartbeats ───
 
 
+def load_heartbeat_task():
+    path = os.path.join(WORKSPACE, "HEARTBEAT.md")
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        task = f.read().strip()
+    return task or None
+
+
 def setup_heartbeats():
     """Configure recurring agent tasks."""
+    global heartbeats_started
 
-    def morning_briefing():
-        print("\n⏰ Heartbeat: morning briefing")
+    with heartbeats_lock:
+        if heartbeats_started:
+            return
+        heartbeats_started = True
+
+    def heartbeat():
+        task = load_heartbeat_task()
+        if task is None:
+            return
+
+        print("\n⏰ Heartbeat")
         # Use an isolated session key so cron doesn't pollute main chat
-        session_key = "cron:morning-briefing"
+        session_key = "cron:heartbeat"
 
-        response_text = run_agent(
-            session_key,
-            "Good morning! Check today's date and give me a motivational quote.",
-            AGENTS["main"],
-        )
+        response_text = run_agent(session_key, task, AGENTS["main"])
         print(f"🤖 {response_text}\n")
         # In production, you'd send this to Telegram/Discord too
 
-    schedule.every().day.at("07:30").do(morning_briefing)
+    schedule.every().day.at("07:30").do(heartbeat)
 
     # Run the scheduler in a background thread
     def scheduler_loop():
