@@ -32,6 +32,7 @@ client = anthropic.Anthropic(
 WORKSPACE = os.path.expanduser(".pebble")
 SESSIONS_DIR = os.path.join(WORKSPACE, "sessions")
 MEMORY_DIR = os.path.join(WORKSPACE, "memory")
+SKILLS_DIR = os.path.join(WORKSPACE, "skills")
 CONVERSATIONS_DIR = os.path.join(WORKSPACE, "conversations")
 APPROVALS_FILE = os.path.join(WORKSPACE, "exec-approvals.json")
 MAX_TOOL_TURNS = 20
@@ -39,6 +40,7 @@ MAX_TOOL_OUTPUT_CHARS = 12000
 TELEGRAM_MAX_LENGTH = 4096
 TELEGRAM_SEND_RETRIES = 3
 WEB_SEARCH_MAX_RESULTS = 5
+MAX_SKILL_DESCRIPTION_CHARS = 240
 HEARTBEAT_SESSION_KEY = "cron:heartbeat"
 heartbeats_started = False
 heartbeats_lock = threading.Lock()
@@ -95,7 +97,7 @@ def truncate_output(text):
 
 
 def ensure_workspace():
-    for path in [WORKSPACE, SESSIONS_DIR, MEMORY_DIR, CONVERSATIONS_DIR]:
+    for path in [WORKSPACE, SESSIONS_DIR, MEMORY_DIR, SKILLS_DIR, CONVERSATIONS_DIR]:
         os.makedirs(path, exist_ok=True)
 
 
@@ -156,6 +158,94 @@ def list_sessions():
         )
 
     return "\n".join(rows) if rows else "No sessions found."
+
+
+def first_markdown_paragraph(content):
+    lines = []
+    in_frontmatter = False
+
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped == "---":
+            in_frontmatter = not in_frontmatter
+            continue
+        if in_frontmatter or not stripped:
+            if lines:
+                break
+            continue
+        if stripped.startswith("#"):
+            continue
+        lines.append(stripped)
+
+    return " ".join(lines)
+
+
+def extract_skill_description(content):
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("description:"):
+            description = stripped.split(":", 1)[1].strip().strip("\"'")
+            if description:
+                return description
+
+    return first_markdown_paragraph(content)
+
+
+def truncate_skill_description(description):
+    if len(description) <= MAX_SKILL_DESCRIPTION_CHARS:
+        return description
+    return f"{description[:MAX_SKILL_DESCRIPTION_CHARS].rstrip()}..."
+
+
+def discover_skills():
+    if not os.path.isdir(SKILLS_DIR):
+        return []
+
+    skills = []
+    for entry in sorted(os.scandir(SKILLS_DIR), key=lambda e: e.name.lower()):
+        if not entry.is_dir():
+            continue
+        skill_path = os.path.join(entry.path, "SKILL.md")
+        if not os.path.isfile(skill_path):
+            continue
+        try:
+            with open(skill_path, "r", encoding="utf-8") as f:
+                content = f.read()
+        except UnicodeDecodeError:
+            continue
+
+        description = truncate_skill_description(extract_skill_description(content))
+        skills.append(
+            {
+                "name": entry.name,
+                "path": os.path.relpath(skill_path, WORKSPACE),
+                "description": description or "No description provided.",
+            }
+        )
+
+    return skills
+
+
+def build_skills_context():
+    skills = discover_skills()
+    if not skills:
+        return ""
+
+    lines = [
+        "## Local skills",
+        "The workspace has local skills. Do not execute skill scripts automatically.",
+        "Before using a skill, read its SKILL.md with read_file and follow its instructions.",
+    ]
+    for skill in skills:
+        lines.append(f"- {skill['name']} ({skill['path']}): {skill['description']}")
+    return "\n".join(lines)
+
+
+def build_agent_system_prompt(agent):
+    skills_context = build_skills_context()
+    if not skills_context:
+        return agent["soul"]
+    return f"{agent['soul']}\n\n{skills_context}"
 
 
 def get_conversation_archive_path(now=None):
@@ -538,7 +628,7 @@ def run_agent(session_key, user_text, agent):
             response = client.messages.create(
                 model=MODEL,
                 max_tokens=4096,
-                system=agent["soul"],
+                system=build_agent_system_prompt(agent),
                 thinking={"type": "disabled"},
                 tools=TOOLS,
                 messages=messages_with_runtime_context(messages, user_message_index),
