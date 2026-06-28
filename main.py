@@ -38,6 +38,7 @@ MAX_TOOL_OUTPUT_CHARS = 12000
 TELEGRAM_MAX_LENGTH = 4096
 TELEGRAM_SEND_RETRIES = 3
 WEB_SEARCH_MAX_RESULTS = 5
+HEARTBEAT_SESSION_KEY = "cron:heartbeat"
 heartbeats_started = False
 heartbeats_lock = threading.Lock()
 
@@ -593,9 +594,11 @@ Commands:
   /new                 Start a new session
   /clear               Clear current session
   /sessions            List local sessions
+  /heartbeat           Show heartbeat status
+  /trigger             Run heartbeat now
+  /quit, /exit, /q     Exit CLI
   /memory <query>      Search local memory
-  /research <query>    Ask the research agent
-  /quit, /exit, /q     Exit CLI"""
+  /research <query>    Ask the research agent"""
 
 
 def build_gateway_help_text():
@@ -607,6 +610,8 @@ Commands:
   /new                 Start a new session
   /clear               Clear current session
   /sessions            List local sessions
+  /heartbeat           Show heartbeat status
+  /trigger             Run heartbeat now
   /memory <query>      Search local memory
   /research <query>    Ask the research agent"""
 
@@ -709,13 +714,36 @@ def compact_session(session_key, messages):
 # ─── Cron / Heartbeats ───
 
 
+def get_heartbeat_path():
+    return os.path.join(WORKSPACE, "HEARTBEAT.md")
+
+
 def load_heartbeat_task():
-    path = os.path.join(WORKSPACE, "HEARTBEAT.md")
+    path = get_heartbeat_path()
     if not os.path.exists(path):
         return None
     with open(path, "r", encoding="utf-8") as f:
         task = f.read().strip()
     return task or None
+
+
+def build_heartbeat_status_text():
+    path = get_heartbeat_path()
+    if not os.path.exists(path):
+        return f"Heartbeat: disabled\nFile: {path}\nReason: file does not exist"
+
+    task = load_heartbeat_task()
+    if task is None:
+        return f"Heartbeat: disabled\nFile: {path}\nReason: file is empty"
+
+    return f"Heartbeat: enabled\nFile: {path}\nTask length: {len(task)} characters"
+
+
+def run_heartbeat_task():
+    task = load_heartbeat_task()
+    if task is None:
+        return None
+    return run_agent(HEARTBEAT_SESSION_KEY, task, AGENTS["main"])
 
 
 def setup_heartbeats():
@@ -728,15 +756,11 @@ def setup_heartbeats():
         heartbeats_started = True
 
     def heartbeat():
-        task = load_heartbeat_task()
-        if task is None:
+        response_text = run_heartbeat_task()
+        if response_text is None:
             return
 
         print("\n⏰ Heartbeat")
-        # Use an isolated session key so cron doesn't pollute main chat
-        session_key = "cron:heartbeat"
-
-        response_text = run_agent(session_key, task, AGENTS["main"])
         print(f"🤖 {response_text}\n")
         # In production, you'd send this to Telegram/Discord too
 
@@ -808,6 +832,26 @@ async def handle_sessions(update: Update, context) -> None:
     await reply_long_text(update.message, list_sessions())
 
 
+async def handle_heartbeat(update: Update, context) -> None:
+    if not is_owner(update) or update.message is None:
+        return
+
+    await reply_long_text(update.message, build_heartbeat_status_text())
+
+
+async def handle_trigger(update: Update, context) -> None:
+    if not is_owner(update) or update.message is None:
+        return
+
+    response_text = run_heartbeat_task()
+    if response_text is None:
+        await reply_text_with_retries(
+            update.message, "Heartbeat skipped: HEARTBEAT.md is missing or empty."
+        )
+    else:
+        await reply_long_text(update.message, f"[Pebble] {response_text}")
+
+
 async def handle_new(update: Update, context) -> None:
     if not is_owner(update) or update.effective_user is None or update.message is None:
         return
@@ -842,8 +886,8 @@ def run_cli():
     print(f"  Agents: {', '.join(a['name'] for a in AGENTS.values())}")
     print(f"  Workspace: {WORKSPACE}")
     print(
-        "  Commands: /help, /memory <query>, /sessions, "
-        "/new, /clear, /research <query>, /quit"
+        "  Commands: /help, /sessions, /new, /clear, /heartbeat, "
+        "/trigger, /quit, /memory <query>, /research <query>"
     )
 
     while True:
@@ -866,6 +910,16 @@ def run_cli():
             continue
         if user_input.lower() == "/sessions":
             print(list_sessions())
+            continue
+        if user_input.lower() == "/heartbeat":
+            print(build_heartbeat_status_text())
+            continue
+        if user_input.lower() == "/trigger":
+            response_text = run_heartbeat_task()
+            if response_text is None:
+                print("Heartbeat skipped: HEARTBEAT.md is missing or empty.")
+            else:
+                print(f"🤖 [Pebble] {response_text}")
             continue
         if user_input.lower() in ["/quit", "/exit", "/q"]:
             print("Goodbye!")
@@ -894,10 +948,12 @@ def run_gateway():
     app.add_handler(CommandHandler("start", handle_start))
     app.add_handler(CommandHandler("help", handle_help))
     app.add_handler(CommandHandler("memory", handle_memory))
+    app.add_handler(CommandHandler("research", handle_message))
     app.add_handler(CommandHandler("sessions", handle_sessions))
+    app.add_handler(CommandHandler("heartbeat", handle_heartbeat))
+    app.add_handler(CommandHandler("trigger", handle_trigger))
     app.add_handler(CommandHandler("new", handle_new))
     app.add_handler(CommandHandler("clear", handle_clear))
-    app.add_handler(CommandHandler("research", handle_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_error_handler(handle_error)
     app.run_polling()
