@@ -26,6 +26,8 @@ WORKSPACE = os.path.expanduser(".pebble")
 SESSIONS_DIR = os.path.join(WORKSPACE, "sessions")
 MEMORY_DIR = os.path.join(WORKSPACE, "memory")
 APPROVALS_FILE = os.path.join(WORKSPACE, "exec-approvals.json")
+MAX_TOOL_TURNS = 20
+TELEGRAM_MAX_LENGTH = 4096
 
 # ─── Command Queue ───
 
@@ -237,45 +239,59 @@ def serialize_content(content):
     return serialized
 
 
-def run_agent(messages, soul):
-    """Run one full agent turn (may involve multiple tool calls)."""
-    while True:
-        response = client.messages.create(
-            model=MODEL,
-            max_tokens=4096,
-            system=soul,
-            thinking={"type": "disabled"},
-            tools=TOOLS,
-            messages=messages,
-        )
+def run_agent(session_key, user_text, agent):
+    """Run a full agent turn: load session, call LLM in a loop, save."""
+    with session_locks[session_key]:
+        messages = load_session(session_key)
+        messages = compact_session(session_key, messages)
+        messages.append({"role": "user", "content": user_text})
 
-        content = serialize_content(response.content)
-        messages.append({"role": "assistant", "content": content})
+        for _ in range(MAX_TOOL_TURNS):
+            response = client.messages.create(
+                model=MODEL,
+                max_tokens=4096,
+                system=agent["soul"],
+                thinking={"type": "disabled"},
+                tools=TOOLS,
+                messages=messages,
+            )
 
-        # If the AI is done (no tool use), return the text
-        if response.stop_reason == "end_turn":
-            text = ""
-            for block in response.content:
-                if hasattr(block, "text"):
-                    text += block.text
-            return text, messages
+            content = serialize_content(response.content)
+            messages.append({"role": "assistant", "content": content})
 
-        # Process tool calls
-        if response.stop_reason == "tool_use":
-            tool_results = []
-            for block in response.content:
-                if block.type == "tool_use":
-                    print(f"  Tool: {block.name}({json.dumps(block.input)})")
-                    result = execute_tool(block.name, block.input)
-                    tool_results.append(
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": block.id,
-                            "content": str(result),
-                        }
-                    )
+            # If the AI is done (no tool use), return the text
+            if response.stop_reason == "end_turn":
+                text = ""
+                for block in response.content:
+                    if hasattr(block, "text"):
+                        text += block.text
+                save_session(session_key, messages)
+                return text
 
-            messages.append({"role": "user", "content": tool_results})
+            # Process tool calls
+            if response.stop_reason == "tool_use":
+                tool_results = []
+                for block in response.content:
+                    if block.type == "tool_use":
+                        print(f"  Tool: {block.name}({json.dumps(block.input)})")
+                        result = execute_tool(block.name, block.input)
+                        tool_results.append(
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": block.id,
+                                "content": str(result),
+                            }
+                        )
+
+                messages.append({"role": "user", "content": tool_results})
+
+        save_session(session_key, messages)
+        return "(max turns reached)"
+
+
+def split_telegram_message(text):
+    for i in range(0, len(text), TELEGRAM_MAX_LENGTH):
+        yield text[i : i + TELEGRAM_MAX_LENGTH]
 
 
 # ─── Multi-Agent Routing ───
@@ -367,18 +383,11 @@ def setup_heartbeats():
         # Use an isolated session key so cron doesn't pollute main chat
         session_key = "cron:morning-briefing"
 
-        with session_locks[session_key]:
-            messages = load_session(session_key)
-            messages.append(
-                {
-                    "role": "user",
-                    "content": "Good morning! Check today's date and give me a motivational quote.",
-                }
-            )
-
-            response_text, messages = run_agent(messages, AGENTS["main"]["soul"])
-            save_session(session_key, messages)
-
+        response_text = run_agent(
+            session_key,
+            "Good morning! Check today's date and give me a motivational quote.",
+            AGENTS["main"],
+        )
         print(f"🤖 {response_text}\n")
         # In production, you'd send this to Telegram/Discord too
 
@@ -399,16 +408,9 @@ async def handle_message(update: Update, context) -> None:
     agent = AGENTS[agent_id]
     session_key = f"{agent['session_prefix']}:{user_id}"
 
-    with session_locks[session_key]:
-        messages = load_session(session_key)
-        messages = compact_session(session_key, messages)
-        messages.append({"role": "user", "content": message_text})
-
-        response_text, messages = run_agent(messages, agent["soul"])
-
-        save_session(session_key, messages)
-
-    await update.message.reply_text(f"[{agent['name']}] {response_text}")
+    response_text = run_agent(session_key, message_text, agent)
+    for chunk in split_telegram_message(f"[{agent['name']}] {response_text}"):
+        await update.message.reply_text(chunk)
 
 
 def run_cli():
@@ -427,7 +429,7 @@ def run_cli():
     while True:
         try:
             user_input = input("You: ").strip()
-        except EOFError, KeyboardInterrupt:
+        except (EOFError, KeyboardInterrupt):
             print("\nGoodbye!")
             return
 
@@ -445,15 +447,7 @@ def run_cli():
         agent = AGENTS[agent_id]
         sk = session_key if agent_id == "main" else f"{agent['session_prefix']}:repl"
 
-        with session_locks[sk]:
-            messages = load_session(sk)
-            messages = compact_session(sk, messages)
-            messages.append({"role": "user", "content": message_text})
-
-            response_text, messages = run_agent(messages, agent["soul"])
-
-            save_session(sk, messages)
-
+        response_text = run_agent(sk, message_text, agent)
         print(f"🤖 [{agent['name']}] {response_text}")
 
 
