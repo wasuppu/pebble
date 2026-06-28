@@ -10,6 +10,7 @@ import threading
 import anthropic
 from collections import defaultdict
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from telegram import Update
 from telegram.constants import ChatAction
 from telegram.error import NetworkError, TimedOut
@@ -18,6 +19,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash")
+LOCAL_TIMEZONE = os.getenv("PEBBLE_TIMEZONE", "Asia/Shanghai")
 OWNER_ID = os.getenv("TELEGRAM_OWNER_ID")
 OWNER_ID = int(OWNER_ID) if OWNER_ID else None
 client = anthropic.Anthropic(
@@ -416,11 +418,31 @@ def serialize_content(content):
     return serialized
 
 
+def build_runtime_context():
+    now = datetime.now(ZoneInfo(LOCAL_TIMEZONE))
+    return (
+        "[Runtime context]\n"
+        f"Current local date and time: {now.strftime('%Y-%m-%d %H:%M:%S %Z')}.\n"
+        f"Timezone: {LOCAL_TIMEZONE}.\n"
+        "When the user asks about current, recent, today, yesterday, last night, "
+        "or other time-sensitive events, use web_search before answering."
+    )
+
+
+def messages_with_runtime_context(messages, user_message_index):
+    prepared = list(messages)
+    user_message = dict(prepared[user_message_index])
+    user_message["content"] = f"{build_runtime_context()}\n\n{user_message['content']}"
+    prepared[user_message_index] = user_message
+    return prepared
+
+
 def run_agent(session_key, user_text, agent):
     """Run a full agent turn: load session, call LLM in a loop, save."""
     with session_locks[session_key]:
         messages = load_session(session_key)
         messages = compact_session(session_key, messages)
+        user_message_index = len(messages)
         messages.append({"role": "user", "content": user_text})
 
         for _ in range(MAX_TOOL_TURNS):
@@ -430,7 +452,7 @@ def run_agent(session_key, user_text, agent):
                 system=agent["soul"],
                 thinking={"type": "disabled"},
                 tools=TOOLS,
-                messages=messages,
+                messages=messages_with_runtime_context(messages, user_message_index),
             )
 
             content = serialize_content(response.content)
