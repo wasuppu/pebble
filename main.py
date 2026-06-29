@@ -40,6 +40,7 @@ CONVERSATIONS_DIR = os.path.join(WORKSPACE, "conversations")
 APPROVALS_FILE = os.path.join(WORKSPACE, "exec-approvals.json")
 MAX_TOOL_TURNS = 20
 MAX_TOOL_OUTPUT_CHARS = 12000
+MAX_TOOL_PROGRESS_CHARS = 300
 TELEGRAM_MAX_LENGTH = 4096
 TELEGRAM_SEND_RETRIES = 3
 WEB_SEARCH_MAX_RESULTS = 5
@@ -245,7 +246,9 @@ def parse_conversation_archive(path, date_key):
     for block in content.split("\n---\n"):
         lines = [line.strip() for line in block.splitlines() if line.strip()]
         header = next((line for line in lines if line.startswith("### ")), "")
-        session_line = next((line for line in lines if line.startswith("Session: `")), "")
+        session_line = next(
+            (line for line in lines if line.startswith("Session: `")), ""
+        )
         if not header or not session_line:
             continue
 
@@ -855,7 +858,14 @@ def messages_with_runtime_context(messages, user_message_index):
     return prepared
 
 
-def run_agent(session_key, user_text, agent):
+def format_tool_progress(name, tool_input):
+    payload = json.dumps(tool_input, ensure_ascii=False)
+    if len(payload) > MAX_TOOL_PROGRESS_CHARS:
+        payload = f"{payload[:MAX_TOOL_PROGRESS_CHARS].rstrip()}..."
+    return f"Tool: {name}({payload})"
+
+
+def run_agent(session_key, user_text, agent, progress_callback=None):
     """Run a full agent turn: load session, call LLM in a loop, save."""
     with session_locks[session_key]:
         messages = load_session(session_key)
@@ -890,10 +900,10 @@ def run_agent(session_key, user_text, agent):
                 tool_results = []
                 for block in response.content:
                     if block.type == "tool_use":
-                        print(
-                            f"  Tool: {block.name}("
-                            f"{json.dumps(block.input, ensure_ascii=False)})"
-                        )
+                        progress_text = format_tool_progress(block.name, block.input)
+                        print(f"  {progress_text}")
+                        if progress_callback is not None:
+                            progress_callback(progress_text)
                         result = execute_tool(block.name, block.input)
                         tool_results.append(
                             {
@@ -909,7 +919,7 @@ def run_agent(session_key, user_text, agent):
         return "(max turns reached)"
 
 
-def run_skill(skill_name, user_text, peer_id):
+def run_skill(skill_name, user_text, peer_id, progress_callback=None):
     skill = find_skill(skill_name)
     if skill is None:
         return None
@@ -917,7 +927,7 @@ def run_skill(skill_name, user_text, peer_id):
     skill_content = read_skill_content(skill)
     skill_agent = build_skill_agent(skill, skill_content)
     session_key = f"{skill_agent['session_prefix']}:{peer_id}"
-    response_text = run_agent(session_key, user_text, skill_agent)
+    response_text = run_agent(session_key, user_text, skill_agent, progress_callback)
     return skill, session_key, response_text
 
 
@@ -934,7 +944,7 @@ async def reply_text_with_retries(message, text):
     last_error = None
     for attempt in range(TELEGRAM_SEND_RETRIES):
         try:
-            await message.reply_text(text)
+            await message.reply_text(text, disable_web_page_preview=True)
             return
         except (NetworkError, TimedOut) as e:
             last_error = e
@@ -1171,7 +1181,16 @@ async def handle_message(update: Update, context) -> None:
     await context.bot.send_chat_action(
         chat_id=update.effective_chat.id, action=ChatAction.TYPING
     )
-    response_text = run_agent(session_key, message_text, agent)
+    loop = asyncio.get_running_loop()
+
+    def progress_callback(progress_text):
+        asyncio.run_coroutine_threadsafe(
+            reply_text_with_retries(update.message, progress_text), loop
+        )
+
+    response_text = await loop.run_in_executor(
+        None, lambda: run_agent(session_key, message_text, agent, progress_callback)
+    )
     append_conversation_archive(
         "gateway:telegram", session_key, original_text, agent["name"], response_text
     )
@@ -1257,7 +1276,19 @@ async def handle_skill(update: Update, context) -> None:
 
     skill_name = parts[1]
     user_text = parts[2] if len(parts) > 2 else ""
-    result = run_skill(skill_name, user_text, str(update.effective_user.id))
+    loop = asyncio.get_running_loop()
+
+    def progress_callback(progress_text):
+        asyncio.run_coroutine_threadsafe(
+            reply_text_with_retries(update.message, progress_text), loop
+        )
+
+    result = await loop.run_in_executor(
+        None,
+        lambda: run_skill(
+            skill_name, user_text, str(update.effective_user.id), progress_callback
+        ),
+    )
     if result is None:
         await reply_text_with_retries(update.message, "Skill not found.")
         return
