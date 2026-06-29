@@ -234,6 +234,89 @@ def list_sessions():
     return "\n".join(rows) if rows else "No sessions found."
 
 
+def parse_conversation_archive(path, date_key):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            content = f.read()
+    except UnicodeDecodeError:
+        return []
+
+    entries = []
+    for block in content.split("\n---\n"):
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        header = next((line for line in lines if line.startswith("### ")), "")
+        session_line = next((line for line in lines if line.startswith("Session: `")), "")
+        if not header or not session_line:
+            continue
+
+        header_parts = [part.strip() for part in header[4:].split("|")]
+        if len(header_parts) < 3:
+            continue
+
+        session_key = session_line.removeprefix("Session: `").removesuffix("`")
+        user_index = lines.index("**User**") if "**User**" in lines else -1
+        preview = ""
+        if user_index != -1 and user_index + 1 < len(lines):
+            preview = lines[user_index + 1]
+
+        entries.append(
+            {
+                "id": f"{date_key}:{len(entries) + 1}",
+                "timestamp": header_parts[0],
+                "source": header_parts[1],
+                "agent": header_parts[2],
+                "session_key": session_key,
+                "preview": preview,
+            }
+        )
+
+    return entries
+
+
+def discover_conversation_entries():
+    if not os.path.isdir(CONVERSATIONS_DIR):
+        return []
+
+    entries = []
+    for entry in sorted(os.scandir(CONVERSATIONS_DIR), key=lambda e: e.name.lower()):
+        if not entry.is_file() or not entry.name.endswith(".md"):
+            continue
+        date_key = entry.name.removesuffix(".md")
+        entries.extend(parse_conversation_archive(entry.path, date_key))
+    return entries
+
+
+def resumable_conversation_entries():
+    return [
+        entry
+        for entry in discover_conversation_entries()
+        if entry["session_key"].startswith(AGENTS["main"]["session_prefix"] + ":")
+    ]
+
+
+def list_conversations():
+    entries = resumable_conversation_entries()
+    if not entries:
+        return "No resumable conversations found."
+
+    rows = ["Use /resume <id> to continue a conversation."]
+    for entry in entries[-20:]:
+        preview = f" | {entry['preview'][:80]}" if entry["preview"] else ""
+        rows.append(
+            f"{entry['id']} | {entry['timestamp']} | {entry['source']} | "
+            f"{entry['session_key']}{preview}"
+        )
+
+    return "\n".join(rows)
+
+
+def find_conversation_entry(conversation_id):
+    for entry in resumable_conversation_entries():
+        if entry["id"] == conversation_id:
+            return entry
+    return None
+
+
 def first_markdown_paragraph(content):
     lines = []
     in_frontmatter = False
@@ -829,6 +912,10 @@ def run_skill(skill_name, user_text, peer_id):
     return skill, session_key, response_text
 
 
+def build_resume_confirmation(entry):
+    return f"Resumed conversation: {entry['id']}"
+
+
 def split_telegram_message(text):
     for i in range(0, len(text), TELEGRAM_MAX_LENGTH):
         yield text[i : i + TELEGRAM_MAX_LENGTH]
@@ -868,6 +955,8 @@ Commands:
   /new                 Start a new session
   /clear               Clear current session
   /sessions            List local sessions
+  /conversations       List resumable conversations
+  /resume <id>         Resume a conversation
   /heartbeat           Show heartbeat status
   /trigger             Run heartbeat now
   /skills              List installed skills
@@ -886,6 +975,8 @@ Commands:
   /new                 Start a new session
   /clear               Clear current session
   /sessions            List local sessions
+  /conversations       List resumable conversations
+  /resume <id>         Resume a conversation
   /heartbeat           Show heartbeat status
   /trigger             Run heartbeat now
   /skills              List installed skills
@@ -1114,6 +1205,31 @@ async def handle_sessions(update: Update, context) -> None:
     await reply_long_text(update.message, list_sessions())
 
 
+async def handle_conversations(update: Update, context) -> None:
+    if not is_owner(update) or update.message is None:
+        return
+
+    await reply_long_text(update.message, list_conversations())
+
+
+async def handle_resume(update: Update, context) -> None:
+    if not is_owner(update) or update.effective_user is None or update.message is None:
+        return
+
+    parts = update.message.text.split(maxsplit=1)
+    if len(parts) == 1:
+        await reply_text_with_retries(update.message, "Usage: /resume <id>")
+        return
+
+    entry = find_conversation_entry(parts[1])
+    if entry is None:
+        await reply_text_with_retries(update.message, "Conversation not found.")
+        return
+
+    gateway_main_sessions[str(update.effective_user.id)] = entry["session_key"]
+    await reply_text_with_retries(update.message, build_resume_confirmation(entry))
+
+
 async def handle_skills(update: Update, context) -> None:
     if not is_owner(update) or update.message is None:
         return
@@ -1202,9 +1318,9 @@ def run_cli():
     print(f"  Agents: {', '.join(a['name'] for a in AGENTS.values())}")
     print(f"  Workspace: {WORKSPACE}")
     print(
-        "  Commands: /help, /sessions, /new, /clear, /heartbeat, "
-        "/trigger, /skills, /skill <name> [text], /quit, /memory <query>, "
-        "/research <query>"
+        "  Commands: /help, /sessions, /conversations, /resume <id>, /new, "
+        "/clear, /heartbeat, /trigger, /skills, /skill <name> [text], /quit, "
+        "/memory <query>, /research <query>"
     )
 
     while True:
@@ -1227,6 +1343,22 @@ def run_cli():
             continue
         if user_input.lower() == "/sessions":
             print(list_sessions())
+            continue
+        if user_input.lower() == "/conversations":
+            print(list_conversations())
+            continue
+        if user_input.lower() == "/resume":
+            print("Usage: /resume <id>")
+            continue
+        if user_input.lower().startswith("/resume "):
+            conversation_id = user_input.split(maxsplit=1)[1]
+            entry = find_conversation_entry(conversation_id)
+            if entry is None:
+                print("Conversation not found.")
+                continue
+
+            session_key = entry["session_key"]
+            print(build_resume_confirmation(entry))
             continue
         if user_input.lower() == "/skills":
             print(list_skills())
@@ -1289,6 +1421,8 @@ def run_gateway():
     app.add_handler(CommandHandler("memory", handle_memory))
     app.add_handler(CommandHandler("research", handle_message))
     app.add_handler(CommandHandler("sessions", handle_sessions))
+    app.add_handler(CommandHandler("conversations", handle_conversations))
+    app.add_handler(CommandHandler("resume", handle_resume))
     app.add_handler(CommandHandler("skills", handle_skills))
     app.add_handler(CommandHandler("skill", handle_skill))
     app.add_handler(CommandHandler("heartbeat", handle_heartbeat))
