@@ -453,22 +453,33 @@ def build_skill_agent(skill, skill_content):
     return {
         "name": "Pebble",
         "soul": (
-            f"{AGENTS['main']['soul']}\n\n"
-            "## Active skill\n"
-            f"Use the following installed local skill: {skill['name']}.\n"
-            "Follow its SKILL.md instructions for this turn. "
+            "You are Pebble executing one explicitly requested local skill.\n"
+            f"Active skill: {skill['name']}.\n\n"
+            "Follow the SKILL.md instructions below as the primary behavior for this turn. "
+            "Do not answer as the default assistant if that would bypass the skill. "
+            "If the skill says to announce its use, ask questions, create a plan, or follow "
+            "a specific output format, do that exactly. "
+            "Use memory_search only when the skill or the user specifically asks for saved "
+            "memory, or when missing user/project context is required. "
+            "Use web_search or web_fetch when answering requires external factual knowledge "
+            "that is not provided by the user or the skill. "
             "Do not search for or install remote skills. "
-            "If the skill instructions explicitly require running a script, "
-            "use the existing run_command tool and its approval flow.\n\n"
+            "If the skill instructions explicitly require running a script, use the existing "
+            "run_command tool and its approval flow.\n\n"
+            "## SKILL.md\n"
             "```markdown\n"
             f"{skill_content}\n"
             "```"
         ),
         "session_prefix": f"skill:{skill['name']}",
+        "include_skills_context": False,
     }
 
 
 def build_agent_system_prompt(agent):
+    if not agent.get("include_skills_context", True):
+        return agent["soul"]
+
     skills_context = build_skills_context()
     if not skills_context:
         return agent["soul"]
@@ -511,7 +522,11 @@ AGENTS = {
             "## Memory\n"
             f"Your workspace is {WORKSPACE}.\n"
             "Use save_memory to store important information across sessions.\n"
-            "Use memory_search at the start of conversations to recall context."
+            "Use memory_search at the start of conversations to recall context.\n"
+            "Memory is not a substitute for external facts. If the user asks for "
+            "factual knowledge, current information, or anything you are not sure "
+            "about from the conversation and memory, use web_search before answering. "
+            "When search snippets are not enough, use web_fetch to read the source."
         ),
         "session_prefix": "agent:main",
     },
