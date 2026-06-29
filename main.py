@@ -362,29 +362,38 @@ def truncate_skill_description(description):
     return f"{description[:MAX_SKILL_DESCRIPTION_CHARS].rstrip()}..."
 
 
+def iter_skill_files():
+    if not os.path.isdir(SKILLS_DIR):
+        return
+
+    for entry in sorted(os.scandir(SKILLS_DIR), key=lambda e: e.name.lower()):
+        if entry.is_dir():
+            skill_path = os.path.join(entry.path, "SKILL.md")
+            if os.path.isfile(skill_path):
+                yield entry.name, skill_path
+        elif entry.is_file() and entry.name.endswith(".SKILL.md"):
+            fallback_name = entry.name.removesuffix(".SKILL.md")
+            yield fallback_name, entry.path
+
+
 def discover_skills():
     if not os.path.isdir(SKILLS_DIR):
         return []
 
     skills = []
-    for entry in sorted(os.scandir(SKILLS_DIR), key=lambda e: e.name.lower()):
-        if not entry.is_dir():
-            continue
-        skill_path = os.path.join(entry.path, "SKILL.md")
-        if not os.path.isfile(skill_path):
-            continue
+    for fallback_name, skill_path in iter_skill_files():
         try:
             with open(skill_path, "r", encoding="utf-8") as f:
                 content = f.read()
         except UnicodeDecodeError:
             continue
 
-        name = extract_frontmatter_field(content, "name") or entry.name
+        name = extract_frontmatter_field(content, "name") or fallback_name
         description = truncate_skill_description(extract_skill_description(content))
         skills.append(
             {
                 "name": name,
-                "directory": entry.name,
+                "source": fallback_name,
                 "path": os.path.relpath(skill_path, WORKSPACE),
                 "description": description or "No description provided.",
             }
