@@ -39,6 +39,7 @@ MEMORY_DIR = os.path.join(WORKSPACE, "memory")
 SKILLS_DIR = os.path.join(WORKSPACE, "skills")
 CONVERSATIONS_DIR = os.path.join(WORKSPACE, "conversations")
 APPROVALS_FILE = os.path.join(WORKSPACE, "exec-approvals.json")
+HEARTBEAT_CONFIG_FILE = os.path.join(WORKSPACE, "heartbeat.json")
 MAX_TOOL_TURNS = 20
 MAX_TOOL_OUTPUT_CHARS = 12000
 MAX_TOOL_PROGRESS_CHARS = 300
@@ -50,6 +51,19 @@ WEB_FETCH_MAX_BYTES = 1_000_000
 WEB_FETCH_TIMEOUT_SECONDS = 15
 MAX_SKILL_DESCRIPTION_CHARS = 240
 HEARTBEAT_SESSION_KEY = "cron:heartbeat"
+HEARTBEAT_SCHEDULE_TAG = "pebble-heartbeat"
+DEFAULT_HEARTBEAT_CONFIG = {"interval_minutes": 1440}
+HEARTBEAT_SET_USAGE_TEXT = "Usage: /heartbeat_set <minutes> <task>"
+HEARTBEAT_TEMPLATE = """# Pebble Heartbeat
+
+Replace this template with a recurring instruction for Pebble.
+
+Example:
+Review recent memory and conversation notes, then tell me what needs attention.
+
+Run /heartbeat to inspect status.
+Run /trigger to test it manually.
+"""
 heartbeats_started = False
 heartbeats_lock = threading.Lock()
 
@@ -110,6 +124,8 @@ def truncate_output(text):
 def ensure_workspace():
     for path in [WORKSPACE, SESSIONS_DIR, MEMORY_DIR, SKILLS_DIR, CONVERSATIONS_DIR]:
         os.makedirs(path, exist_ok=True)
+    ensure_heartbeat_template()
+    ensure_heartbeat_config()
 
 
 def resolve_workspace_path(path):
@@ -1076,6 +1092,9 @@ Commands:
   /conversations       List resumable conversations
   /resume <id>         Resume a conversation
   /heartbeat           Show heartbeat status
+  /heartbeat_set <minutes> <task>
+                       Configure heartbeat
+  /heartbeat_clear     Disable heartbeat
   /trigger             Run heartbeat now
   /skills              List installed skills
   /skill <name> [text] Use an installed skill
@@ -1096,6 +1115,9 @@ Commands:
   /conversations       List resumable conversations
   /resume <id>         Resume a conversation
   /heartbeat           Show heartbeat status
+  /heartbeat_set <minutes> <task>
+                       Configure heartbeat
+  /heartbeat_clear     Disable heartbeat
   /trigger             Run heartbeat now
   /skills              List installed skills
   /skill <name> [text] Use an installed skill
@@ -1205,25 +1227,143 @@ def get_heartbeat_path():
     return os.path.join(WORKSPACE, "HEARTBEAT.md")
 
 
+def normalize_heartbeat_content(content):
+    return content.strip().replace("\r\n", "\n")
+
+
+def is_heartbeat_template(content):
+    return normalize_heartbeat_content(content) == normalize_heartbeat_content(
+        HEARTBEAT_TEMPLATE
+    )
+
+
+def ensure_heartbeat_template():
+    path = get_heartbeat_path()
+    if os.path.exists(path):
+        return
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(HEARTBEAT_TEMPLATE)
+
+
+def ensure_heartbeat_config():
+    if os.path.exists(HEARTBEAT_CONFIG_FILE):
+        return
+    save_heartbeat_config(DEFAULT_HEARTBEAT_CONFIG)
+
+
+def normalize_heartbeat_config(config):
+    if not isinstance(config, dict):
+        raise ValueError("heartbeat.json must contain an object.")
+
+    interval_minutes = config.get("interval_minutes")
+    if not isinstance(interval_minutes, int) or interval_minutes < 1:
+        raise ValueError("heartbeat interval_minutes must be a positive integer.")
+
+    return {"interval_minutes": interval_minutes}
+
+
+def load_heartbeat_config():
+    ensure_heartbeat_config()
+    with open(HEARTBEAT_CONFIG_FILE, "r", encoding="utf-8") as f:
+        return normalize_heartbeat_config(json.load(f))
+
+
+def save_heartbeat_config(config):
+    normalized = normalize_heartbeat_config(config)
+    os.makedirs(WORKSPACE, exist_ok=True)
+    with open(HEARTBEAT_CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(normalized, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    return normalized
+
+
+def format_heartbeat_schedule(config):
+    interval_minutes = config["interval_minutes"]
+    unit = "minute" if interval_minutes == 1 else "minutes"
+    return f"every {interval_minutes} {unit}"
+
+
+def parse_heartbeat_config_input(text):
+    parts = text.strip().split(maxsplit=1)
+    if len(parts) < 2:
+        raise ValueError(HEARTBEAT_SET_USAGE_TEXT)
+
+    try:
+        interval_minutes = int(parts[0])
+    except ValueError:
+        raise ValueError("Heartbeat interval must be a number of minutes.") from None
+
+    config = normalize_heartbeat_config({"interval_minutes": interval_minutes})
+    return config, parts[1].strip()
+
+
+def write_heartbeat_task(task_text):
+    ensure_workspace()
+    with open(get_heartbeat_path(), "w", encoding="utf-8") as f:
+        f.write(task_text.strip() + "\n")
+
+
+def configure_heartbeat(schedule_and_task):
+    config, task_text = parse_heartbeat_config_input(schedule_and_task)
+    if not task_text:
+        raise ValueError("Heartbeat task cannot be empty.")
+
+    save_heartbeat_config(config)
+    write_heartbeat_task(task_text)
+    configure_heartbeat_schedule()
+    return (
+        f"Heartbeat configured\n"
+        f"Schedule: {format_heartbeat_schedule(config)}\n"
+        f"Task length: {len(task_text)} characters"
+    )
+
+
+def clear_heartbeat():
+    ensure_workspace()
+    with open(get_heartbeat_path(), "w", encoding="utf-8") as f:
+        f.write(HEARTBEAT_TEMPLATE)
+    configure_heartbeat_schedule()
+    return "Heartbeat disabled."
+
+
 def load_heartbeat_task():
+    ensure_workspace()
     path = get_heartbeat_path()
     if not os.path.exists(path):
         return None
     with open(path, "r", encoding="utf-8") as f:
         task = f.read().strip()
+    if is_heartbeat_template(task):
+        return None
     return task or None
 
 
 def build_heartbeat_status_text():
+    ensure_workspace()
     path = get_heartbeat_path()
+    try:
+        config = load_heartbeat_config()
+        schedule_text = format_heartbeat_schedule(config)
+    except (json.JSONDecodeError, ValueError) as exc:
+        schedule_text = f"invalid ({exc})"
+
     if not os.path.exists(path):
-        return f"Heartbeat: disabled\nFile: {path}\nReason: file does not exist"
+        return f"Heartbeat: disabled\nFile: {path}\nSchedule: {schedule_text}\nReason: file does not exist\nNext: /heartbeat_set 30 <task>"
 
-    task = load_heartbeat_task()
-    if task is None:
-        return f"Heartbeat: disabled\nFile: {path}\nReason: file is empty"
+    with open(path, "r", encoding="utf-8") as f:
+        content = f.read()
 
-    return f"Heartbeat: enabled\nFile: {path}\nTask length: {len(task)} characters"
+    task = content.strip()
+    if not task:
+        return f"Heartbeat: disabled\nFile: {path}\nSchedule: {schedule_text}\nReason: file is empty\nNext: /heartbeat_set 30 <task>"
+
+    if is_heartbeat_template(task):
+        return f"Heartbeat: disabled\nFile: {path}\nSchedule: {schedule_text}\nReason: default template\nNext: /heartbeat_set 30 <task>"
+
+    return (
+        f"Heartbeat: enabled\nFile: {path}\nSchedule: {schedule_text}\n"
+        f"Task length: {len(task)} characters\nManual test: /trigger"
+    )
 
 
 def run_heartbeat_task():
@@ -1233,25 +1373,41 @@ def run_heartbeat_task():
     return run_agent(HEARTBEAT_SESSION_KEY, task, AGENTS["main"])
 
 
+def configure_heartbeat_schedule():
+    schedule.clear(HEARTBEAT_SCHEDULE_TAG)
+
+    if load_heartbeat_task() is None:
+        return
+
+    try:
+        config = load_heartbeat_config()
+    except (json.JSONDecodeError, ValueError):
+        return
+
+    schedule.every(config["interval_minutes"]).minutes.do(heartbeat_tick).tag(
+        HEARTBEAT_SCHEDULE_TAG
+    )
+
+
+def heartbeat_tick():
+    response_text = run_heartbeat_task()
+    if response_text is None:
+        return
+
+    print("\n⏰ Heartbeat")
+    print(f"🤖 {response_text}\n")
+
+
 def setup_heartbeats():
     """Configure recurring agent tasks."""
     global heartbeats_started
+
+    configure_heartbeat_schedule()
 
     with heartbeats_lock:
         if heartbeats_started:
             return
         heartbeats_started = True
-
-    def heartbeat():
-        response_text = run_heartbeat_task()
-        if response_text is None:
-            return
-
-        print("\n⏰ Heartbeat")
-        print(f"🤖 {response_text}\n")
-        # In production, you'd send this to Telegram/Discord too
-
-    schedule.every().day.at("07:30").do(heartbeat)
 
     # Run the scheduler in a background thread
     def scheduler_loop():
@@ -1450,6 +1606,31 @@ async def handle_heartbeat(update: Update, context) -> None:
     await reply_long_text(update.message, build_heartbeat_status_text())
 
 
+async def handle_heartbeat_set(update: Update, context) -> None:
+    if not is_owner(update) or update.message is None:
+        return
+
+    parts = update.message.text.split(maxsplit=1)
+    if len(parts) == 1:
+        await reply_text_with_retries(update.message, HEARTBEAT_SET_USAGE_TEXT)
+        return
+
+    try:
+        result = configure_heartbeat(parts[1])
+    except ValueError as exc:
+        await reply_text_with_retries(update.message, f"Heartbeat config error: {exc}")
+        return
+
+    await reply_text_with_retries(update.message, result)
+
+
+async def handle_heartbeat_clear(update: Update, context) -> None:
+    if not is_owner(update) or update.message is None:
+        return
+
+    await reply_text_with_retries(update.message, clear_heartbeat())
+
+
 async def handle_trigger(update: Update, context) -> None:
     if not is_owner(update) or update.message is None:
         return
@@ -1457,7 +1638,7 @@ async def handle_trigger(update: Update, context) -> None:
     response_text = run_heartbeat_task()
     if response_text is None:
         await reply_text_with_retries(
-            update.message, "Heartbeat skipped: HEARTBEAT.md is missing or empty."
+            update.message, "Heartbeat skipped: heartbeat is not configured."
         )
     else:
         await reply_long_text(update.message, f"[Pebble] {response_text}")
@@ -1498,7 +1679,8 @@ def run_cli():
     print(f"  Workspace: {WORKSPACE}")
     print(
         "  Commands: /help, /sessions, /conversations, /resume <id>, /new, "
-        "/clear, /heartbeat, /trigger, /skills, /skill <name> [text], /quit, "
+        "/clear, /heartbeat, /heartbeat_set, /heartbeat_clear, /trigger, "
+        "/skills, /skill <name> [text], /quit, "
         "/memory <query>, /research <query>"
     )
 
@@ -1563,10 +1745,22 @@ def run_cli():
         if user_input.lower() == "/heartbeat":
             print(build_heartbeat_status_text())
             continue
+        if user_input.lower() == "/heartbeat_set":
+            print(HEARTBEAT_SET_USAGE_TEXT)
+            continue
+        if user_input.lower().startswith("/heartbeat_set "):
+            try:
+                print(configure_heartbeat(user_input.split(maxsplit=1)[1]))
+            except ValueError as exc:
+                print(f"Heartbeat config error: {exc}")
+            continue
+        if user_input.lower() == "/heartbeat_clear":
+            print(clear_heartbeat())
+            continue
         if user_input.lower() == "/trigger":
             response_text = run_heartbeat_task()
             if response_text is None:
-                print("Heartbeat skipped: HEARTBEAT.md is missing or empty.")
+                print("Heartbeat skipped: heartbeat is not configured.")
             else:
                 print(f"🤖 [Pebble] {response_text}")
             continue
@@ -1612,6 +1806,8 @@ def run_gateway():
     app.add_handler(CommandHandler("skills", handle_skills))
     app.add_handler(CommandHandler("skill", handle_skill))
     app.add_handler(CommandHandler("heartbeat", handle_heartbeat))
+    app.add_handler(CommandHandler("heartbeat_set", handle_heartbeat_set))
+    app.add_handler(CommandHandler("heartbeat_clear", handle_heartbeat_clear))
     app.add_handler(CommandHandler("trigger", handle_trigger))
     app.add_handler(CommandHandler("new", handle_new))
     app.add_handler(CommandHandler("clear", handle_clear))
