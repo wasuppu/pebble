@@ -56,8 +56,10 @@ WEB_FETCH_TIMEOUT_SECONDS = 15
 MAX_SKILL_DESCRIPTION_CHARS = 240
 HEARTBEAT_SESSION_KEY = "cron:heartbeat"
 HEARTBEAT_SCHEDULE_TAG = "pebble-heartbeat"
-DEFAULT_HEARTBEAT_CONFIG = {"interval_minutes": 1440}
-HEARTBEAT_SET_USAGE_TEXT = "Usage: /heartbeat_set <minutes> <task>"
+DEFAULT_HEARTBEAT_CONFIG = {"interval_seconds": 86400}
+HEARTBEAT_SET_USAGE_TEXT = (
+    "Usage: /heartbeat_set <interval> <task> (examples: 10s hello, 5m check, 30 check)"
+)
 HEARTBEAT_TEMPLATE = """# Pebble Heartbeat
 
 Replace this template with a recurring instruction for Pebble.
@@ -78,6 +80,9 @@ gateway_main_sessions = {}
 pending_command_approvals = {}
 pending_command_approvals_lock = threading.Lock()
 pending_command_approval_counter = itertools.count(1)
+telegram_gateway_bot = None
+telegram_gateway_loop = None
+telegram_gateway_default_chat_id = None
 
 # ─── Permission Controls ───
 
@@ -938,7 +943,7 @@ def execute_tool(name, tool_input, approval_callback=None, tool_context=None):
         return search_memory(tool_input["query"])
 
     elif name == "cron":
-        return run_cron_tool(tool_input)
+        return run_cron_tool(tool_input, tool_context)
 
     elif name == "background_task":
         return run_background_task_tool(tool_input, tool_context)
@@ -1122,6 +1127,37 @@ async def send_long_telegram_text(bot, chat_id, text):
         await send_telegram_text_with_retries(bot, chat_id, chunk)
 
 
+def remember_telegram_gateway_context(chat_id, loop=None):
+    global telegram_gateway_loop, telegram_gateway_default_chat_id
+
+    telegram_gateway_default_chat_id = str(chat_id)
+    if loop is not None:
+        telegram_gateway_loop = loop
+
+
+def build_telegram_tool_context(chat_id, bot, loop):
+    remember_telegram_gateway_context(chat_id, loop)
+    return {
+        "notify_channel": "telegram",
+        "notify_chat_id": str(chat_id),
+        "telegram_bot": bot,
+        "telegram_loop": loop,
+    }
+
+
+def send_telegram_gateway_text(chat_id, text):
+    if telegram_gateway_bot is None:
+        raise ValueError("telegram gateway bot is not available")
+
+    coroutine = send_long_telegram_text(telegram_gateway_bot, str(chat_id), text)
+    if telegram_gateway_loop is not None and telegram_gateway_loop.is_running():
+        future = asyncio.run_coroutine_threadsafe(coroutine, telegram_gateway_loop)
+        future.result(timeout=TELEGRAM_SEND_RETRIES * 5)
+        return
+
+    asyncio.run(coroutine)
+
+
 def is_owner(update):
     return OWNER_ID is None or (
         update.effective_user is not None and update.effective_user.id == OWNER_ID
@@ -1204,7 +1240,7 @@ Commands:
   /conversations       List resumable conversations
   /resume <id>         Resume a conversation
   /heartbeat           Show heartbeat status
-  /heartbeat_set <minutes> <task>
+  /heartbeat_set <interval> <task>
                        Configure heartbeat
   /heartbeat_clear     Disable heartbeat
   /trigger             Run heartbeat now
@@ -1227,7 +1263,7 @@ Commands:
   /conversations       List resumable conversations
   /resume <id>         Resume a conversation
   /heartbeat           Show heartbeat status
-  /heartbeat_set <minutes> <task>
+  /heartbeat_set <interval> <task>
                        Configure heartbeat
   /heartbeat_clear     Disable heartbeat
   /trigger             Run heartbeat now
@@ -1506,7 +1542,7 @@ def next_cron_job_id(name, jobs):
     return f"{base}-{suffix}"
 
 
-def add_cron_job(tool_input):
+def add_cron_job(tool_input, tool_context=None):
     jobs = load_cron_jobs()
     missing = [
         field
@@ -1527,13 +1563,23 @@ def add_cron_job(tool_input):
     except ValueError as exc:
         return f"Cron job error: {exc}"
 
+    chat_id = tool_input.get("chat_id")
+    channel = str(tool_input["channel"]).strip()
+    if (
+        not chat_id
+        and channel == "telegram"
+        and tool_context
+        and tool_context.get("notify_channel") == "telegram"
+    ):
+        chat_id = tool_context.get("notify_chat_id")
+
     job = {
         "id": explicit_id or next_cron_job_id(name, jobs),
         "name": name,
         "schedule": schedule_text,
         "message": str(tool_input["message"]).strip(),
-        "channel": str(tool_input["channel"]).strip(),
-        "chat_id": tool_input.get("chat_id"),
+        "channel": channel,
+        "chat_id": chat_id,
         "enabled": True,
         "next_run": None,
         "last_run": None,
@@ -1553,13 +1599,13 @@ def remove_cron_job(job_id):
     return f"Cron job removed: {job_id}"
 
 
-def run_cron_tool(tool_input):
+def run_cron_tool(tool_input, tool_context=None):
     action = str(tool_input.get("action", "")).strip().lower()
     try:
         if action == "list":
             return list_cron_jobs()
         if action == "add":
-            return add_cron_job(tool_input)
+            return add_cron_job(tool_input, tool_context)
         if action == "remove":
             job_id = str(tool_input.get("id", "")).strip()
             if not job_id:
@@ -1571,6 +1617,28 @@ def run_cron_tool(tool_input):
         return f"Cron job file error: {exc}"
 
     return "Cron job error: action must be add, list, or remove."
+
+
+def deliver_cron_result(job, response_text):
+    channel = job["channel"]
+    if channel != "telegram":
+        return
+
+    chat_id = job["chat_id"] or telegram_gateway_default_chat_id
+    if not chat_id:
+        raise ValueError("telegram cron job is missing chat_id")
+
+    message = f"[Cron:{job['name']}]\n{response_text}"
+    send_telegram_gateway_text(chat_id, message)
+
+
+def deliver_heartbeat_result(response_text):
+    if not telegram_gateway_default_chat_id:
+        raise ValueError("telegram heartbeat delivery is missing chat_id")
+
+    send_telegram_gateway_text(
+        telegram_gateway_default_chat_id, f"[Heartbeat]\n{response_text}"
+    )
 
 
 BACKGROUND_TASK_FIELDS = [
@@ -2110,6 +2178,7 @@ def run_due_cron_jobs(now=None):
                 response_text = run_agent(f"cron:{job['id']}", job["message"], AGENTS["main"])
                 print(f"\n⏰ Cron job {job['id']}")
                 print(f"🤖 {response_text}\n")
+                deliver_cron_result(job, response_text)
                 job["last_run"] = format_cron_datetime(now)
                 job["next_run"] = format_cron_datetime(upcoming_run)
                 job["last_error"] = None
@@ -2163,11 +2232,19 @@ def normalize_heartbeat_config(config):
     if not isinstance(config, dict):
         raise ValueError("heartbeat.json must contain an object.")
 
-    interval_minutes = config.get("interval_minutes")
-    if not isinstance(interval_minutes, int) or interval_minutes < 1:
-        raise ValueError("heartbeat interval_minutes must be a positive integer.")
+    interval_seconds = config.get("interval_seconds")
+    if interval_seconds is None:
+        interval_minutes = config.get("interval_minutes")
+        if not isinstance(interval_minutes, int) or interval_minutes < 1:
+            raise ValueError(
+                "heartbeat interval_seconds must be a positive integer."
+            )
+        interval_seconds = interval_minutes * 60
 
-    return {"interval_minutes": interval_minutes}
+    if not isinstance(interval_seconds, int) or interval_seconds < 1:
+        raise ValueError("heartbeat interval_seconds must be a positive integer.")
+
+    return {"interval_seconds": interval_seconds}
 
 
 def load_heartbeat_config():
@@ -2186,9 +2263,39 @@ def save_heartbeat_config(config):
 
 
 def format_heartbeat_schedule(config):
-    interval_minutes = config["interval_minutes"]
-    unit = "minute" if interval_minutes == 1 else "minutes"
-    return f"every {interval_minutes} {unit}"
+    interval_seconds = config["interval_seconds"]
+    if interval_seconds % 60 == 0:
+        interval_minutes = interval_seconds // 60
+        unit = "minute" if interval_minutes == 1 else "minutes"
+        return f"every {interval_minutes} {unit}"
+
+    unit = "second" if interval_seconds == 1 else "seconds"
+    return f"every {interval_seconds} {unit}"
+
+
+def parse_heartbeat_interval_token(token):
+    value = token.strip().lower()
+    unit = "minutes"
+    number_text = value
+    if value.endswith("s"):
+        number_text = value[:-1]
+        unit = "seconds"
+    elif value.endswith("m"):
+        number_text = value[:-1]
+
+    try:
+        interval = int(number_text)
+    except ValueError:
+        raise ValueError(
+            "Heartbeat interval must be structured, such as 10s, 5m, or 30."
+        ) from None
+
+    if interval < 1:
+        raise ValueError("Heartbeat interval must be positive.")
+
+    if unit == "minutes":
+        interval *= 60
+    return interval
 
 
 def parse_heartbeat_config_input(text):
@@ -2196,12 +2303,9 @@ def parse_heartbeat_config_input(text):
     if len(parts) < 2:
         raise ValueError(HEARTBEAT_SET_USAGE_TEXT)
 
-    try:
-        interval_minutes = int(parts[0])
-    except ValueError:
-        raise ValueError("Heartbeat interval must be a number of minutes.") from None
-
-    config = normalize_heartbeat_config({"interval_minutes": interval_minutes})
+    config = normalize_heartbeat_config(
+        {"interval_seconds": parse_heartbeat_interval_token(parts[0])}
+    )
     return config, parts[1].strip()
 
 
@@ -2274,11 +2378,22 @@ def build_heartbeat_status_text():
     )
 
 
-def run_heartbeat_task():
+def run_heartbeat_task(
+    progress_callback=None,
+    approval_callback=None,
+    tool_context=None,
+):
     task = load_heartbeat_task()
     if task is None:
         return None
-    return run_agent(HEARTBEAT_SESSION_KEY, task, AGENTS["main"])
+    return run_agent(
+        HEARTBEAT_SESSION_KEY,
+        task,
+        AGENTS["main"],
+        progress_callback,
+        approval_callback,
+        tool_context=tool_context,
+    )
 
 
 def configure_heartbeat_schedule():
@@ -2292,7 +2407,7 @@ def configure_heartbeat_schedule():
     except (json.JSONDecodeError, ValueError):
         return
 
-    schedule.every(config["interval_minutes"]).minutes.do(heartbeat_tick).tag(
+    schedule.every(config["interval_seconds"]).seconds.do(heartbeat_tick).tag(
         HEARTBEAT_SCHEDULE_TAG
     )
 
@@ -2304,6 +2419,11 @@ def heartbeat_tick():
 
     print("\n⏰ Heartbeat")
     print(f"🤖 {response_text}\n")
+    if telegram_gateway_default_chat_id:
+        try:
+            deliver_heartbeat_result(response_text)
+        except Exception as exc:
+            print(f"Heartbeat delivery error: {exc}")
 
 
 def setup_heartbeats():
@@ -2322,7 +2442,7 @@ def setup_heartbeats():
         while True:
             schedule.run_pending()
             run_due_cron_jobs()
-            time.sleep(60)
+            time.sleep(1)
 
     threading.Thread(target=scheduler_loop, daemon=True).start()
 
@@ -2382,12 +2502,7 @@ async def handle_message(update: Update, context) -> None:
     def approval_callback(command):
         return request_telegram_command_approval(update.message, loop, command)
 
-    tool_context = {
-        "notify_channel": "telegram",
-        "notify_chat_id": str(update.effective_chat.id),
-        "telegram_bot": context.bot,
-        "telegram_loop": loop,
-    }
+    tool_context = build_telegram_tool_context(update.effective_chat.id, context.bot, loop)
 
     turn_result = await loop.run_in_executor(
         None,
@@ -2556,6 +2671,7 @@ async def handle_heartbeat_set(update: Update, context) -> None:
     if not is_owner(update) or update.message is None:
         return
 
+    remember_telegram_gateway_context(update.effective_chat.id, asyncio.get_running_loop())
     parts = update.message.text.split(maxsplit=1)
     if len(parts) == 1:
         await reply_text_with_retries(update.message, HEARTBEAT_SET_USAGE_TEXT)
@@ -2581,7 +2697,25 @@ async def handle_trigger(update: Update, context) -> None:
     if not is_owner(update) or update.message is None:
         return
 
-    response_text = run_heartbeat_task()
+    loop = asyncio.get_running_loop()
+
+    def progress_callback(progress_text):
+        asyncio.run_coroutine_threadsafe(
+            reply_text_with_retries(update.message, progress_text), loop
+        )
+
+    def approval_callback(command):
+        return request_telegram_command_approval(update.message, loop, command)
+
+    tool_context = build_telegram_tool_context(update.effective_chat.id, context.bot, loop)
+    response_text = await loop.run_in_executor(
+        None,
+        lambda: run_heartbeat_task(
+            progress_callback,
+            approval_callback,
+            tool_context=tool_context,
+        ),
+    )
     if response_text is None:
         await reply_text_with_retries(
             update.message, "Heartbeat skipped: heartbeat is not configured."
@@ -2732,14 +2866,17 @@ def run_cli():
 
 
 def run_gateway():
+    global telegram_gateway_bot
+
     ensure_workspace()
-    setup_heartbeats()
     app = (
         Application.builder()
         .token(os.environ["TELEGRAM_BOT_TOKEN"])
         .concurrent_updates(True)
         .build()
     )
+    telegram_gateway_bot = app.bot
+    setup_heartbeats()
     app.add_handler(CommandHandler("start", handle_start))
     app.add_handler(CommandHandler("help", handle_help))
     app.add_handler(CommandHandler("approve", handle_approve))
