@@ -2327,20 +2327,47 @@ def setup_heartbeats():
     threading.Thread(target=scheduler_loop, daemon=True).start()
 
 
-async def handle_message(update: Update, context) -> None:
-    if not is_owner(update) or not update.message or not update.message.text:
-        return
-
-    user_id = str(update.effective_user.id)
-    original_text = update.message.text
+def run_gateway_turn(
+    channel_name,
+    peer_id,
+    original_text,
+    progress_callback=None,
+    approval_callback=None,
+    tool_context=None,
+):
     agent_id, message_text = resolve_agent(original_text)
     agent = AGENTS[agent_id]
     if agent_id == "main":
         session_key = gateway_main_sessions.get(
-            user_id, default_main_session_key(user_id)
+            peer_id, default_main_session_key(peer_id)
         )
     else:
-        session_key = f"{agent['session_prefix']}:{user_id}"
+        session_key = f"{agent['session_prefix']}:{peer_id}"
+
+    response_text = run_agent(
+        session_key,
+        message_text,
+        agent,
+        progress_callback,
+        approval_callback,
+        tool_context=tool_context,
+    )
+    append_conversation_archive(
+        f"gateway:{channel_name}",
+        session_key,
+        original_text,
+        agent["name"],
+        response_text,
+    )
+    return agent, session_key, response_text
+
+
+async def handle_message(update: Update, context) -> None:
+    if not is_owner(update) or not update.message or not update.message.text:
+        return
+
+    peer_id = str(update.effective_user.id)
+    original_text = update.message.text
 
     await context.bot.send_chat_action(
         chat_id=update.effective_chat.id, action=ChatAction.TYPING
@@ -2362,20 +2389,18 @@ async def handle_message(update: Update, context) -> None:
         "telegram_loop": loop,
     }
 
-    response_text = await loop.run_in_executor(
+    turn_result = await loop.run_in_executor(
         None,
-        lambda: run_agent(
-            session_key,
-            message_text,
-            agent,
+        lambda: run_gateway_turn(
+            "telegram",
+            peer_id,
+            original_text,
             progress_callback,
             approval_callback,
             tool_context=tool_context,
         ),
     )
-    append_conversation_archive(
-        "gateway:telegram", session_key, original_text, agent["name"], response_text
-    )
+    agent, session_key, response_text = turn_result
     await reply_long_text(update.message, f"[{agent['name']}] {response_text}")
 
 
