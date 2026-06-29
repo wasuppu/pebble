@@ -739,17 +739,17 @@ TOOLS = [
     },
     {
         "name": "background_task",
-        "description": "Start, list, or read long-running background tasks. Use this for work that should not block the current conversation.",
+        "description": "Start, list, read, or cancel long-running background tasks. Use this for work that should not block the current conversation.",
         "input_schema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "description": "One of: start, list, read.",
+                    "description": "One of: start, list, read, cancel.",
                 },
                 "id": {
                     "type": "string",
-                    "description": "Background task id. Required for read.",
+                    "description": "Background task id. Required for read and cancel.",
                 },
                 "title": {
                     "type": "string",
@@ -766,7 +766,7 @@ TOOLS = [
 ]
 
 
-def execute_tool(name, tool_input, approval_callback=None):
+def execute_tool(name, tool_input, approval_callback=None, tool_context=None):
     if name == "run_command":
         cmd = tool_input["command"]
         safety = check_command_safety(cmd)
@@ -941,7 +941,7 @@ def execute_tool(name, tool_input, approval_callback=None):
         return run_cron_tool(tool_input)
 
     elif name == "background_task":
-        return run_background_task_tool(tool_input)
+        return run_background_task_tool(tool_input, tool_context)
 
     return f"Unknown tool: {name}"
 
@@ -1000,6 +1000,7 @@ def run_agent(
     progress_callback=None,
     approval_callback=None,
     tools=TOOLS,
+    tool_context=None,
 ):
     """Run a full agent turn: load session, call LLM in a loop, save."""
     with session_locks[session_key]:
@@ -1039,7 +1040,9 @@ def run_agent(
                         print(f"  {progress_text}")
                         if progress_callback is not None:
                             progress_callback(progress_text)
-                        result = execute_tool(block.name, block.input, approval_callback)
+                        result = execute_tool(
+                            block.name, block.input, approval_callback, tool_context
+                        )
                         tool_results.append(
                             {
                                 "type": "tool_result",
@@ -1095,6 +1098,28 @@ async def reply_long_text(message, text):
     text = text or "(no response)"
     for chunk in split_telegram_message(text):
         await reply_text_with_retries(message, chunk)
+
+
+async def send_telegram_text_with_retries(bot, chat_id, text):
+    last_error = None
+    for attempt in range(TELEGRAM_SEND_RETRIES):
+        try:
+            await bot.send_message(
+                chat_id=chat_id, text=text, disable_web_page_preview=True
+            )
+            return
+        except (NetworkError, TimedOut) as e:
+            last_error = e
+            if attempt + 1 == TELEGRAM_SEND_RETRIES:
+                raise
+            await asyncio.sleep(2**attempt)
+    raise last_error
+
+
+async def send_long_telegram_text(bot, chat_id, text):
+    text = text or "(no response)"
+    for chunk in split_telegram_message(text):
+        await send_telegram_text_with_retries(bot, chat_id, chunk)
 
 
 def is_owner(update):
@@ -1559,9 +1584,14 @@ BACKGROUND_TASK_FIELDS = [
     "completed_at",
     "result",
     "error",
+    "notify_channel",
+    "notify_chat_id",
+    "cancel_requested",
 ]
-BACKGROUND_TASK_STATUSES = {"running", "succeeded", "failed"}
+BACKGROUND_TASK_STATUSES = {"running", "succeeded", "failed", "canceled"}
 background_tasks_lock = threading.Lock()
+background_task_notification_contexts = {}
+background_task_notification_lock = threading.Lock()
 
 
 def background_now_text():
@@ -1586,7 +1616,14 @@ def normalize_background_task(record, index):
         raise ValueError(f"Background task #{index} has invalid status.")
     normalized["status"] = status
 
-    for field in ["started_at", "completed_at", "result", "error"]:
+    for field in [
+        "started_at",
+        "completed_at",
+        "result",
+        "error",
+        "notify_channel",
+        "notify_chat_id",
+    ]:
         value = record.get(field)
         if value is None:
             normalized[field] = None
@@ -1596,6 +1633,8 @@ def normalize_background_task(record, index):
             raise ValueError(
                 f"Background task #{index} field '{field}' must be a string or null."
             )
+
+    normalized["cancel_requested"] = bool(record.get("cancel_requested", False))
 
     return {field: normalized[field] for field in BACKGROUND_TASK_FIELDS}
 
@@ -1663,6 +1702,15 @@ def update_background_task(task_id, **updates):
     return None
 
 
+def get_background_task(task_id):
+    with background_tasks_lock:
+        tasks = load_background_tasks_unlocked()
+        for task in tasks:
+            if task["id"] == task_id:
+                return task
+    return None
+
+
 def restricted_background_tools():
     return [
         tool
@@ -1671,9 +1719,72 @@ def restricted_background_tools():
     ]
 
 
+def register_background_notification(task_id, tool_context):
+    if not tool_context:
+        return
+    if tool_context.get("notify_channel") != "telegram":
+        return
+
+    chat_id = tool_context.get("notify_chat_id")
+    bot = tool_context.get("telegram_bot")
+    loop = tool_context.get("telegram_loop")
+    if not chat_id or bot is None or loop is None:
+        return
+
+    with background_task_notification_lock:
+        background_task_notification_contexts[task_id] = {
+            "chat_id": chat_id,
+            "bot": bot,
+            "loop": loop,
+        }
+
+
+def format_background_task_notification(task):
+    if task["status"] == "succeeded":
+        body = task["result"] or "(no result)"
+        return f"Background task completed: {task['id']}\n\n{body}"
+    if task["status"] == "failed":
+        body = task["error"] or "(no error detail)"
+        return f"Background task failed: {task['id']}\n\n{body}"
+    if task["status"] == "canceled":
+        body = task["error"] or "Canceled by user."
+        return f"Background task canceled: {task['id']}\n\n{body}"
+    return f"Background task updated: {task['id']} | {task['status']}"
+
+
+def notify_background_task(task):
+    if task.get("notify_channel") != "telegram" or not task.get("notify_chat_id"):
+        return
+
+    with background_task_notification_lock:
+        context = background_task_notification_contexts.pop(task["id"], None)
+    if context is None:
+        return
+
+    message = format_background_task_notification(task)
+    future = asyncio.run_coroutine_threadsafe(
+        send_long_telegram_text(context["bot"], context["chat_id"], message),
+        context["loop"],
+    )
+    try:
+        future.result(timeout=TELEGRAM_SEND_RETRIES * 5)
+    except Exception as exc:
+        print(f"Background task notification failed for {task['id']}: {exc}")
+
+
 def run_background_task(task_id):
     task = update_background_task(task_id, status="running", started_at=background_now_text())
     if task is None:
+        return
+    if task["cancel_requested"] or task["status"] == "canceled":
+        canceled = update_background_task(
+            task_id,
+            status="canceled",
+            completed_at=background_now_text(),
+            error="Canceled by user.",
+        )
+        if canceled is not None:
+            notify_background_task(canceled)
         return
 
     try:
@@ -1683,23 +1794,55 @@ def run_background_task(task_id):
             AGENTS["main"],
             tools=restricted_background_tools(),
         )
-        update_background_task(
+        latest = get_background_task(task_id)
+        if latest is not None and (
+            latest["cancel_requested"] or latest["status"] == "canceled"
+        ):
+            canceled = update_background_task(
+                task_id,
+                status="canceled",
+                completed_at=latest["completed_at"] or background_now_text(),
+                error=latest["error"] or "Canceled by user.",
+            )
+            if canceled is not None:
+                notify_background_task(canceled)
+            return
+
+        completed = update_background_task(
             task_id,
             status="succeeded",
             completed_at=background_now_text(),
             result=result,
             error=None,
         )
+        if completed is not None:
+            notify_background_task(completed)
     except Exception as exc:
-        update_background_task(
+        latest = get_background_task(task_id)
+        if latest is not None and (
+            latest["cancel_requested"] or latest["status"] == "canceled"
+        ):
+            canceled = update_background_task(
+                task_id,
+                status="canceled",
+                completed_at=latest["completed_at"] or background_now_text(),
+                error=latest["error"] or "Canceled by user.",
+            )
+            if canceled is not None:
+                notify_background_task(canceled)
+            return
+
+        failed = update_background_task(
             task_id,
             status="failed",
             completed_at=background_now_text(),
             error=str(exc),
         )
+        if failed is not None:
+            notify_background_task(failed)
 
 
-def start_background_task(tool_input):
+def start_background_task(tool_input, tool_context=None):
     prompt = str(tool_input.get("prompt", "")).strip()
     if not prompt:
         return "Background task error: missing field: prompt."
@@ -1719,10 +1862,19 @@ def start_background_task(tool_input):
             "completed_at": None,
             "result": None,
             "error": None,
+            "notify_channel": None,
+            "notify_chat_id": None,
+            "cancel_requested": False,
         }
+        if tool_context and tool_context.get("notify_channel") == "telegram":
+            chat_id = str(tool_context.get("notify_chat_id") or "").strip()
+            if chat_id:
+                task["notify_channel"] = "telegram"
+                task["notify_chat_id"] = chat_id
         tasks.append(task)
         save_background_tasks_unlocked(tasks)
 
+    register_background_notification(task_id, tool_context)
     threading.Thread(target=run_background_task, args=(task_id,), daemon=True).start()
     return f"Background task started: {task_id}"
 
@@ -1770,15 +1922,44 @@ def read_background_task(task_id):
             lines.append(f"Result:\n{task['result']}")
         if task["error"]:
             lines.append(f"Error:\n{task['error']}")
+        if task["cancel_requested"]:
+            lines.append("Cancellation: requested")
         return "\n".join(lines)
 
     return f"Background task not found: {task_id}"
 
 
-def run_background_task_tool(tool_input):
+def cancel_background_task(task_id):
+    try:
+        tasks = load_background_tasks()
+    except json.JSONDecodeError as exc:
+        return f"Background task file error: tasks.json is invalid JSON at line {exc.lineno}, column {exc.colno}."
+    except ValueError as exc:
+        return f"Background task file error: {exc}"
+
+    for task in tasks:
+        if task["id"] != task_id:
+            continue
+        if task["status"] in {"succeeded", "failed", "canceled"}:
+            return f"Background task is already {task['status']}: {task_id}"
+        canceled = update_background_task(
+            task_id,
+            status="canceled",
+            completed_at=background_now_text(),
+            error="Canceled by user.",
+            cancel_requested=True,
+        )
+        if canceled is not None:
+            return f"Background task canceled: {task_id}"
+        return f"Background task not found: {task_id}"
+
+    return f"Background task not found: {task_id}"
+
+
+def run_background_task_tool(tool_input, tool_context=None):
     action = str(tool_input.get("action", "")).strip().lower()
     if action == "start":
-        return start_background_task(tool_input)
+        return start_background_task(tool_input, tool_context)
     if action == "list":
         return list_background_tasks()
     if action == "read":
@@ -1786,7 +1967,12 @@ def run_background_task_tool(tool_input):
         if not task_id:
             return "Background task error: missing field: id."
         return read_background_task(task_id)
-    return "Background task error: action must be start, list, or read."
+    if action == "cancel":
+        task_id = str(tool_input.get("id", "")).strip()
+        if not task_id:
+            return "Background task error: missing field: id."
+        return cancel_background_task(task_id)
+    return "Background task error: action must be start, list, read, or cancel."
 
 
 cron_service_lock = threading.Lock()
@@ -2169,10 +2355,22 @@ async def handle_message(update: Update, context) -> None:
     def approval_callback(command):
         return request_telegram_command_approval(update.message, loop, command)
 
+    tool_context = {
+        "notify_channel": "telegram",
+        "notify_chat_id": str(update.effective_chat.id),
+        "telegram_bot": context.bot,
+        "telegram_loop": loop,
+    }
+
     response_text = await loop.run_in_executor(
         None,
         lambda: run_agent(
-            session_key, message_text, agent, progress_callback, approval_callback
+            session_key,
+            message_text,
+            agent,
+            progress_callback,
+            approval_callback,
+            tool_context=tool_context,
         ),
     )
     append_conversation_archive(
