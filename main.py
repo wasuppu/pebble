@@ -7,6 +7,9 @@ import schedule
 import subprocess
 import sys
 import threading
+import urllib.request
+from html.parser import HTMLParser
+from urllib.parse import urlparse
 import anthropic
 from collections import defaultdict
 from datetime import datetime
@@ -40,6 +43,8 @@ MAX_TOOL_OUTPUT_CHARS = 12000
 TELEGRAM_MAX_LENGTH = 4096
 TELEGRAM_SEND_RETRIES = 3
 WEB_SEARCH_MAX_RESULTS = 5
+WEB_FETCH_MAX_BYTES = 1_000_000
+WEB_FETCH_TIMEOUT_SECONDS = 15
 MAX_SKILL_DESCRIPTION_CHARS = 240
 HEARTBEAT_SESSION_KEY = "cron:heartbeat"
 heartbeats_started = False
@@ -126,6 +131,75 @@ def web_search(query, max_results=WEB_SEARCH_MAX_RESULTS):
         lines.append(f"{index}. {title}\n{url}\n{snippet}")
 
     return "\n\n".join(lines) if lines else "No search results found."
+
+
+class HTMLTextExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.skip_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"script", "style", "noscript"}:
+            self.skip_depth += 1
+        elif tag in {"p", "div", "section", "article", "br", "li", "h1", "h2", "h3"}:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in {"script", "style", "noscript"} and self.skip_depth:
+            self.skip_depth -= 1
+        elif tag in {"p", "div", "section", "article", "li", "h1", "h2", "h3"}:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if self.skip_depth:
+            return
+        text = data.strip()
+        if text:
+            self.parts.append(text)
+
+    def get_text(self):
+        text = " ".join(self.parts)
+        text = re.sub(r"[ \t\r\f\v]+", " ", text)
+        text = re.sub(r"\n\s+", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip()
+
+
+def extract_web_text(content, content_type):
+    if "html" not in content_type.lower():
+        return content.decode("utf-8", errors="replace").strip()
+
+    html = content.decode("utf-8", errors="replace")
+    parser = HTMLTextExtractor()
+    parser.feed(html)
+    return parser.get_text()
+
+
+def web_fetch(url):
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("Only http and https URLs are supported.")
+
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Pebble/0.1 (+https://local)",
+            "Accept": "text/html,text/plain,application/json;q=0.9,*/*;q=0.8",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=WEB_FETCH_TIMEOUT_SECONDS) as response:
+        content_type = response.headers.get("content-type", "")
+        content = response.read(WEB_FETCH_MAX_BYTES + 1)
+
+    truncated = len(content) > WEB_FETCH_MAX_BYTES
+    if truncated:
+        content = content[:WEB_FETCH_MAX_BYTES]
+
+    text = extract_web_text(content, content_type)
+    if truncated:
+        text += f"\n\n[truncated after {WEB_FETCH_MAX_BYTES} bytes]"
+    return text or "(empty response)"
 
 
 def search_memory(query):
@@ -440,6 +514,20 @@ TOOLS = [
         },
     },
     {
+        "name": "web_fetch",
+        "description": "Fetch a web page URL and return readable text from the response body.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "HTTP or HTTPS URL to fetch.",
+                },
+            },
+            "required": ["url"],
+        },
+    },
+    {
         "name": "save_memory",
         "description": "Save important information to long-term memory. Use for user preferences, key facts, and anything worth remembering across sessions.",
         "input_schema": {
@@ -613,6 +701,12 @@ def execute_tool(name, tool_input):
                     tool_input.get("max_results", WEB_SEARCH_MAX_RESULTS),
                 )
             )
+        except Exception as e:
+            return f"Error: {e}"
+
+    elif name == "web_fetch":
+        try:
+            return truncate_output(web_fetch(tool_input["url"]))
         except Exception as e:
             return f"Error: {e}"
 
