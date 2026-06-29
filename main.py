@@ -42,6 +42,8 @@ APPROVALS_FILE = os.path.join(WORKSPACE, "exec-approvals.json")
 HEARTBEAT_CONFIG_FILE = os.path.join(WORKSPACE, "heartbeat.json")
 CRON_DIR = os.path.join(WORKSPACE, "cron")
 CRON_JOBS_FILE = os.path.join(CRON_DIR, "jobs.json")
+BACKGROUND_DIR = os.path.join(WORKSPACE, "background")
+BACKGROUND_TASKS_FILE = os.path.join(BACKGROUND_DIR, "tasks.json")
 MAX_TOOL_TURNS = 20
 MAX_TOOL_OUTPUT_CHARS = 12000
 MAX_TOOL_PROGRESS_CHARS = 300
@@ -131,6 +133,7 @@ def ensure_workspace():
         SKILLS_DIR,
         CONVERSATIONS_DIR,
         CRON_DIR,
+        BACKGROUND_DIR,
     ]:
         os.makedirs(path, exist_ok=True)
     ensure_heartbeat_template()
@@ -734,6 +737,32 @@ TOOLS = [
             "required": ["action"],
         },
     },
+    {
+        "name": "background_task",
+        "description": "Start, list, or read long-running background tasks. Use this for work that should not block the current conversation.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "description": "One of: start, list, read.",
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Background task id. Required for read.",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional short task title for start.",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Task prompt. Required for start.",
+                },
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 
@@ -911,6 +940,9 @@ def execute_tool(name, tool_input, approval_callback=None):
     elif name == "cron":
         return run_cron_tool(tool_input)
 
+    elif name == "background_task":
+        return run_background_task_tool(tool_input)
+
     return f"Unknown tool: {name}"
 
 
@@ -962,7 +994,12 @@ def format_tool_progress(name, tool_input):
 
 
 def run_agent(
-    session_key, user_text, agent, progress_callback=None, approval_callback=None
+    session_key,
+    user_text,
+    agent,
+    progress_callback=None,
+    approval_callback=None,
+    tools=TOOLS,
 ):
     """Run a full agent turn: load session, call LLM in a loop, save."""
     with session_locks[session_key]:
@@ -977,7 +1014,7 @@ def run_agent(
                 max_tokens=4096,
                 system=build_agent_system_prompt(agent),
                 thinking={"type": "disabled"},
-                tools=TOOLS,
+                tools=tools,
                 messages=messages_with_runtime_context(messages, user_message_index),
             )
 
@@ -1509,6 +1546,247 @@ def run_cron_tool(tool_input):
         return f"Cron job file error: {exc}"
 
     return "Cron job error: action must be add, list, or remove."
+
+
+BACKGROUND_TASK_FIELDS = [
+    "id",
+    "title",
+    "prompt",
+    "status",
+    "session_key",
+    "created_at",
+    "started_at",
+    "completed_at",
+    "result",
+    "error",
+]
+BACKGROUND_TASK_STATUSES = {"running", "succeeded", "failed"}
+background_tasks_lock = threading.Lock()
+
+
+def background_now_text():
+    return datetime.now(ZoneInfo(LOCAL_TIMEZONE)).isoformat()
+
+
+def normalize_background_task(record, index):
+    if not isinstance(record, dict):
+        raise ValueError(f"Background task #{index} must be an object.")
+
+    normalized = {}
+    for field in ["id", "title", "prompt", "session_key", "created_at"]:
+        value = record.get(field)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(
+                f"Background task #{index} field '{field}' must be a non-empty string."
+            )
+        normalized[field] = value.strip()
+
+    status = record.get("status")
+    if status not in BACKGROUND_TASK_STATUSES:
+        raise ValueError(f"Background task #{index} has invalid status.")
+    normalized["status"] = status
+
+    for field in ["started_at", "completed_at", "result", "error"]:
+        value = record.get(field)
+        if value is None:
+            normalized[field] = None
+        elif isinstance(value, str):
+            normalized[field] = value
+        else:
+            raise ValueError(
+                f"Background task #{index} field '{field}' must be a string or null."
+            )
+
+    return {field: normalized[field] for field in BACKGROUND_TASK_FIELDS}
+
+
+def load_background_tasks_unlocked():
+    ensure_workspace()
+    if not os.path.exists(BACKGROUND_TASKS_FILE):
+        return []
+
+    with open(BACKGROUND_TASKS_FILE, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    if not isinstance(data, list):
+        raise ValueError("tasks.json must contain a JSON list.")
+
+    return [
+        normalize_background_task(record, index)
+        for index, record in enumerate(data, 1)
+    ]
+
+
+def save_background_tasks_unlocked(tasks):
+    ensure_workspace()
+    normalized = [
+        normalize_background_task(record, index)
+        for index, record in enumerate(tasks, 1)
+    ]
+    with open(BACKGROUND_TASKS_FILE, "w", encoding="utf-8") as f:
+        json.dump(normalized, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    return normalized
+
+
+def load_background_tasks():
+    with background_tasks_lock:
+        return load_background_tasks_unlocked()
+
+
+def save_background_tasks(tasks):
+    with background_tasks_lock:
+        return save_background_tasks_unlocked(tasks)
+
+
+def next_background_task_id(tasks):
+    existing = {task["id"] for task in tasks}
+    timestamp = datetime.now(ZoneInfo(LOCAL_TIMEZONE)).strftime("%Y%m%d%H%M%S")
+    base = f"bg-{timestamp}"
+    if base not in existing:
+        return base
+
+    suffix = 2
+    while f"{base}-{suffix}" in existing:
+        suffix += 1
+    return f"{base}-{suffix}"
+
+
+def update_background_task(task_id, **updates):
+    with background_tasks_lock:
+        tasks = load_background_tasks_unlocked()
+        for task in tasks:
+            if task["id"] == task_id:
+                task.update(updates)
+                save_background_tasks_unlocked(tasks)
+                return task
+    return None
+
+
+def restricted_background_tools():
+    return [
+        tool
+        for tool in TOOLS
+        if tool["name"] not in {"cron", "background_task"}
+    ]
+
+
+def run_background_task(task_id):
+    task = update_background_task(task_id, status="running", started_at=background_now_text())
+    if task is None:
+        return
+
+    try:
+        result = run_agent(
+            task["session_key"],
+            task["prompt"],
+            AGENTS["main"],
+            tools=restricted_background_tools(),
+        )
+        update_background_task(
+            task_id,
+            status="succeeded",
+            completed_at=background_now_text(),
+            result=result,
+            error=None,
+        )
+    except Exception as exc:
+        update_background_task(
+            task_id,
+            status="failed",
+            completed_at=background_now_text(),
+            error=str(exc),
+        )
+
+
+def start_background_task(tool_input):
+    prompt = str(tool_input.get("prompt", "")).strip()
+    if not prompt:
+        return "Background task error: missing field: prompt."
+
+    title = str(tool_input.get("title") or prompt[:80]).strip()
+    with background_tasks_lock:
+        tasks = load_background_tasks_unlocked()
+        task_id = next_background_task_id(tasks)
+        task = {
+            "id": task_id,
+            "title": title,
+            "prompt": prompt,
+            "status": "running",
+            "session_key": f"background:{task_id}",
+            "created_at": background_now_text(),
+            "started_at": None,
+            "completed_at": None,
+            "result": None,
+            "error": None,
+        }
+        tasks.append(task)
+        save_background_tasks_unlocked(tasks)
+
+    threading.Thread(target=run_background_task, args=(task_id,), daemon=True).start()
+    return f"Background task started: {task_id}"
+
+
+def format_background_task_summary(task):
+    completed = task["completed_at"] or "not completed"
+    return f"{task['id']} | {task['status']} | completed: {completed} | {task['title']}"
+
+
+def list_background_tasks():
+    try:
+        tasks = load_background_tasks()
+    except json.JSONDecodeError as exc:
+        return f"Background task file error: tasks.json is invalid JSON at line {exc.lineno}, column {exc.colno}."
+    except ValueError as exc:
+        return f"Background task file error: {exc}"
+
+    if not tasks:
+        return "No background tasks found."
+
+    return "\n".join(format_background_task_summary(task) for task in tasks)
+
+
+def read_background_task(task_id):
+    try:
+        tasks = load_background_tasks()
+    except json.JSONDecodeError as exc:
+        return f"Background task file error: tasks.json is invalid JSON at line {exc.lineno}, column {exc.colno}."
+    except ValueError as exc:
+        return f"Background task file error: {exc}"
+
+    for task in tasks:
+        if task["id"] != task_id:
+            continue
+        lines = [
+            f"Background task: {task['id']}",
+            f"Title: {task['title']}",
+            f"Status: {task['status']}",
+            f"Session: {task['session_key']}",
+            f"Created: {task['created_at']}",
+            f"Started: {task['started_at'] or 'not started'}",
+            f"Completed: {task['completed_at'] or 'not completed'}",
+        ]
+        if task["result"]:
+            lines.append(f"Result:\n{task['result']}")
+        if task["error"]:
+            lines.append(f"Error:\n{task['error']}")
+        return "\n".join(lines)
+
+    return f"Background task not found: {task_id}"
+
+
+def run_background_task_tool(tool_input):
+    action = str(tool_input.get("action", "")).strip().lower()
+    if action == "start":
+        return start_background_task(tool_input)
+    if action == "list":
+        return list_background_tasks()
+    if action == "read":
+        task_id = str(tool_input.get("id", "")).strip()
+        if not task_id:
+            return "Background task error: missing field: id."
+        return read_background_task(task_id)
+    return "Background task error: action must be start, list, or read."
 
 
 cron_service_lock = threading.Lock()
