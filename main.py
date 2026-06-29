@@ -696,6 +696,44 @@ TOOLS = [
             "required": ["query"],
         },
     },
+    {
+        "name": "cron",
+        "description": "Create, list, or remove saved cron jobs. Use structured schedules like 'at 09:00', 'every 30 minutes', or a five-field cron expression.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "description": "One of: add, list, remove.",
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Cron job id. Required for remove; optional for add.",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Human-readable job name. Required for add.",
+                },
+                "schedule": {
+                    "type": "string",
+                    "description": "Required for add. Examples: at 09:00, every 30 minutes, */15 * * * *.",
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Prompt/message to run when the job fires. Required for add.",
+                },
+                "channel": {
+                    "type": "string",
+                    "description": "Delivery channel, such as telegram. Required for add.",
+                },
+                "chat_id": {
+                    "type": "string",
+                    "description": "Optional channel chat id for delivery.",
+                },
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 
@@ -869,6 +907,9 @@ def execute_tool(name, tool_input, approval_callback=None):
 
     elif name == "memory_search":
         return search_memory(tool_input["query"])
+
+    elif name == "cron":
+        return run_cron_tool(tool_input)
 
     return f"Unknown tool: {name}"
 
@@ -1331,6 +1372,124 @@ def list_cron_jobs():
         return "No cron jobs configured."
 
     return "\n".join(format_cron_job_summary(job) for job in jobs)
+
+
+def validate_cron_schedule(schedule_text):
+    schedule_text = schedule_text.strip()
+    if not schedule_text:
+        raise ValueError("schedule must be a non-empty string.")
+
+    if schedule_text.startswith("at "):
+        time_text = schedule_text.removeprefix("at ").strip()
+        if not re.fullmatch(r"\d{2}:\d{2}", time_text):
+            raise ValueError("at schedule must use HH:MM.")
+        hour, minute = [int(part) for part in time_text.split(":")]
+        if hour > 23 or minute > 59:
+            raise ValueError("at schedule time must be between 00:00 and 23:59.")
+        return schedule_text
+
+    if schedule_text.startswith("every "):
+        parts = schedule_text.split()
+        if len(parts) != 3:
+            raise ValueError("every schedule must look like: every 30 minutes.")
+        try:
+            count = int(parts[1])
+        except ValueError:
+            raise ValueError("every schedule interval must be a number.") from None
+        if count < 1:
+            raise ValueError("every schedule interval must be positive.")
+        if parts[2] not in {"minute", "minutes", "hour", "hours", "day", "days"}:
+            raise ValueError("every schedule unit must be minutes, hours, or days.")
+        return schedule_text
+
+    if len(schedule_text.split()) == 5:
+        return schedule_text
+
+    raise ValueError("schedule must be 'at HH:MM', 'every N minutes', or five-field cron.")
+
+
+def slugify_cron_job_id(name):
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    return slug or "job"
+
+
+def next_cron_job_id(name, jobs):
+    existing = {job["id"] for job in jobs}
+    base = slugify_cron_job_id(name)
+    if base not in existing:
+        return base
+
+    suffix = 2
+    while f"{base}-{suffix}" in existing:
+        suffix += 1
+    return f"{base}-{suffix}"
+
+
+def add_cron_job(tool_input):
+    jobs = load_cron_jobs()
+    missing = [
+        field
+        for field in ["name", "schedule", "message", "channel"]
+        if not str(tool_input.get(field, "")).strip()
+    ]
+    if missing:
+        return f"Cron job error: missing fields: {', '.join(missing)}."
+
+    explicit_id = str(tool_input.get("id", "")).strip()
+    existing = {job["id"] for job in jobs}
+    if explicit_id and explicit_id in existing:
+        return f"Cron job error: id already exists: {explicit_id}"
+
+    name = str(tool_input["name"]).strip()
+    try:
+        schedule_text = validate_cron_schedule(str(tool_input["schedule"]))
+    except ValueError as exc:
+        return f"Cron job error: {exc}"
+
+    job = {
+        "id": explicit_id or next_cron_job_id(name, jobs),
+        "name": name,
+        "schedule": schedule_text,
+        "message": str(tool_input["message"]).strip(),
+        "channel": str(tool_input["channel"]).strip(),
+        "chat_id": tool_input.get("chat_id"),
+        "enabled": True,
+        "next_run": None,
+        "last_run": None,
+    }
+    jobs.append(job)
+    normalized = save_cron_jobs(jobs)
+    return f"Cron job added:\n{format_cron_job_summary(normalized[-1])}"
+
+
+def remove_cron_job(job_id):
+    jobs = load_cron_jobs()
+    remaining = [job for job in jobs if job["id"] != job_id]
+    if len(remaining) == len(jobs):
+        return f"Cron job not found: {job_id}"
+
+    save_cron_jobs(remaining)
+    return f"Cron job removed: {job_id}"
+
+
+def run_cron_tool(tool_input):
+    action = str(tool_input.get("action", "")).strip().lower()
+    try:
+        if action == "list":
+            return list_cron_jobs()
+        if action == "add":
+            return add_cron_job(tool_input)
+        if action == "remove":
+            job_id = str(tool_input.get("id", "")).strip()
+            if not job_id:
+                return "Cron job error: missing field: id."
+            return remove_cron_job(job_id)
+    except json.JSONDecodeError as exc:
+        return f"Cron job file error: jobs.json is invalid JSON at line {exc.lineno}, column {exc.colno}."
+    except ValueError as exc:
+        return f"Cron job file error: {exc}"
+
+    return "Cron job error: action must be add, list, or remove."
 
 
 def get_heartbeat_path():
