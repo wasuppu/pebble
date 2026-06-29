@@ -40,6 +40,8 @@ SKILLS_DIR = os.path.join(WORKSPACE, "skills")
 CONVERSATIONS_DIR = os.path.join(WORKSPACE, "conversations")
 APPROVALS_FILE = os.path.join(WORKSPACE, "exec-approvals.json")
 HEARTBEAT_CONFIG_FILE = os.path.join(WORKSPACE, "heartbeat.json")
+CRON_DIR = os.path.join(WORKSPACE, "cron")
+CRON_JOBS_FILE = os.path.join(CRON_DIR, "jobs.json")
 MAX_TOOL_TURNS = 20
 MAX_TOOL_OUTPUT_CHARS = 12000
 MAX_TOOL_PROGRESS_CHARS = 300
@@ -122,7 +124,14 @@ def truncate_output(text):
 
 
 def ensure_workspace():
-    for path in [WORKSPACE, SESSIONS_DIR, MEMORY_DIR, SKILLS_DIR, CONVERSATIONS_DIR]:
+    for path in [
+        WORKSPACE,
+        SESSIONS_DIR,
+        MEMORY_DIR,
+        SKILLS_DIR,
+        CONVERSATIONS_DIR,
+        CRON_DIR,
+    ]:
         os.makedirs(path, exist_ok=True)
     ensure_heartbeat_template()
     ensure_heartbeat_config()
@@ -1221,6 +1230,107 @@ def compact_session(session_key, messages):
 
 
 # ─── Cron / Heartbeats ───
+
+
+CRON_JOB_FIELDS = [
+    "id",
+    "name",
+    "schedule",
+    "message",
+    "channel",
+    "chat_id",
+    "enabled",
+    "next_run",
+    "last_run",
+]
+CRON_JOB_REQUIRED_STRINGS = ["id", "name", "schedule", "message", "channel"]
+CRON_JOB_OPTIONAL_STRINGS = ["chat_id", "next_run", "last_run"]
+
+
+def normalize_cron_required_string(record, field, index):
+    value = record.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Cron job #{index} field '{field}' must be a non-empty string.")
+    return value.strip()
+
+
+def normalize_cron_optional_string(record, field, index):
+    value = record.get(field)
+    if value is None:
+        return None
+    if field == "chat_id" and isinstance(value, int):
+        return str(value)
+    if not isinstance(value, str):
+        raise ValueError(f"Cron job #{index} field '{field}' must be a string or null.")
+    return value.strip() or None
+
+
+def normalize_cron_job(record, index):
+    if not isinstance(record, dict):
+        raise ValueError(f"Cron job #{index} must be an object.")
+
+    normalized = {}
+    for field in CRON_JOB_REQUIRED_STRINGS:
+        normalized[field] = normalize_cron_required_string(record, field, index)
+
+    enabled = record.get("enabled")
+    if not isinstance(enabled, bool):
+        raise ValueError(f"Cron job #{index} field 'enabled' must be true or false.")
+    normalized["enabled"] = enabled
+
+    for field in CRON_JOB_OPTIONAL_STRINGS:
+        normalized[field] = normalize_cron_optional_string(record, field, index)
+
+    return {field: normalized[field] for field in CRON_JOB_FIELDS}
+
+
+def load_cron_jobs():
+    ensure_workspace()
+    if not os.path.exists(CRON_JOBS_FILE):
+        return []
+
+    with open(CRON_JOBS_FILE, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    if not isinstance(data, list):
+        raise ValueError("jobs.json must contain a JSON list.")
+
+    return [normalize_cron_job(record, index) for index, record in enumerate(data, 1)]
+
+
+def save_cron_jobs(jobs):
+    ensure_workspace()
+    normalized = [
+        normalize_cron_job(record, index) for index, record in enumerate(jobs, 1)
+    ]
+    with open(CRON_JOBS_FILE, "w", encoding="utf-8") as f:
+        json.dump(normalized, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    return normalized
+
+
+def format_cron_job_summary(job):
+    state = "enabled" if job["enabled"] else "disabled"
+    next_run = job["next_run"] or "none"
+    last_run = job["last_run"] or "never"
+    return (
+        f"{job['id']} | {state} | {job['schedule']} | {job['channel']} | "
+        f"next_run: {next_run} | last_run: {last_run} | {job['name']}"
+    )
+
+
+def list_cron_jobs():
+    try:
+        jobs = load_cron_jobs()
+    except json.JSONDecodeError as exc:
+        return f"Cron job file error: jobs.json is invalid JSON at line {exc.lineno}, column {exc.colno}."
+    except ValueError as exc:
+        return f"Cron job file error: {exc}"
+
+    if not jobs:
+        return "No cron jobs configured."
+
+    return "\n".join(format_cron_job_summary(job) for job in jobs)
 
 
 def get_heartbeat_path():
