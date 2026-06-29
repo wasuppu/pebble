@@ -3,6 +3,7 @@ import os
 import re
 import json
 import time
+import itertools
 import schedule
 import subprocess
 import sys
@@ -41,6 +42,7 @@ APPROVALS_FILE = os.path.join(WORKSPACE, "exec-approvals.json")
 MAX_TOOL_TURNS = 20
 MAX_TOOL_OUTPUT_CHARS = 12000
 MAX_TOOL_PROGRESS_CHARS = 300
+COMMAND_APPROVAL_TIMEOUT_SECONDS = 600
 TELEGRAM_MAX_LENGTH = 4096
 TELEGRAM_SEND_RETRIES = 3
 WEB_SEARCH_MAX_RESULTS = 5
@@ -55,6 +57,9 @@ heartbeats_lock = threading.Lock()
 
 session_locks = defaultdict(threading.Lock)
 gateway_main_sessions = {}
+pending_command_approvals = {}
+pending_command_approvals_lock = threading.Lock()
+pending_command_approval_counter = itertools.count(1)
 
 # ─── Permission Controls ───
 
@@ -654,17 +659,27 @@ TOOLS = [
 ]
 
 
-def execute_tool(name, tool_input):
+def execute_tool(name, tool_input, approval_callback=None):
     if name == "run_command":
         cmd = tool_input["command"]
         safety = check_command_safety(cmd)
         if safety == "needs_approval":
-            print(f"\n  ⚠️  Command: {cmd}")
-            confirm = input("  Allow? (y/n): ").strip().lower()
-            if confirm != "y":
-                save_approval(cmd, False)
-                return "Permission denied by user."
-            save_approval(cmd, True)
+            if approval_callback is None:
+                print(f"\n  ⚠️  Command: {cmd}")
+                confirm = input("  Allow? (y/n): ").strip().lower()
+                if confirm != "y":
+                    save_approval(cmd, False)
+                    return "Permission denied by user."
+                save_approval(cmd, True)
+            else:
+                approval = approval_callback(cmd)
+                if approval == "approved":
+                    save_approval(cmd, True)
+                elif approval == "denied":
+                    save_approval(cmd, False)
+                    return "Permission denied by user."
+                else:
+                    return "Permission approval timed out."
         try:
             ensure_workspace()
             result = subprocess.run(
@@ -865,7 +880,9 @@ def format_tool_progress(name, tool_input):
     return f"Tool: {name}({payload})"
 
 
-def run_agent(session_key, user_text, agent, progress_callback=None):
+def run_agent(
+    session_key, user_text, agent, progress_callback=None, approval_callback=None
+):
     """Run a full agent turn: load session, call LLM in a loop, save."""
     with session_locks[session_key]:
         messages = load_session(session_key)
@@ -904,7 +921,7 @@ def run_agent(session_key, user_text, agent, progress_callback=None):
                         print(f"  {progress_text}")
                         if progress_callback is not None:
                             progress_callback(progress_text)
-                        result = execute_tool(block.name, block.input)
+                        result = execute_tool(block.name, block.input, approval_callback)
                         tool_results.append(
                             {
                                 "type": "tool_result",
@@ -919,7 +936,7 @@ def run_agent(session_key, user_text, agent, progress_callback=None):
         return "(max turns reached)"
 
 
-def run_skill(skill_name, user_text, peer_id, progress_callback=None):
+def run_skill(skill_name, user_text, peer_id, progress_callback=None, approval_callback=None):
     skill = find_skill(skill_name)
     if skill is None:
         return None
@@ -927,7 +944,9 @@ def run_skill(skill_name, user_text, peer_id, progress_callback=None):
     skill_content = read_skill_content(skill)
     skill_agent = build_skill_agent(skill, skill_content)
     session_key = f"{skill_agent['session_prefix']}:{peer_id}"
-    response_text = run_agent(session_key, user_text, skill_agent, progress_callback)
+    response_text = run_agent(
+        session_key, user_text, skill_agent, progress_callback, approval_callback
+    )
     return skill, session_key, response_text
 
 
@@ -964,6 +983,71 @@ def is_owner(update):
     return OWNER_ID is None or (
         update.effective_user is not None and update.effective_user.id == OWNER_ID
     )
+
+
+def create_pending_command_approval(command, chat_id):
+    approval_id = str(next(pending_command_approval_counter))
+    approval = {
+        "id": approval_id,
+        "chat_id": chat_id,
+        "command": command,
+        "event": threading.Event(),
+        "decision": None,
+        "created_at": time.time(),
+    }
+    with pending_command_approvals_lock:
+        pending_command_approvals[approval_id] = approval
+    return approval
+
+
+def find_latest_pending_command_approval(chat_id):
+    candidates = [
+        approval
+        for approval in pending_command_approvals.values()
+        if approval["chat_id"] == chat_id
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda approval: approval["created_at"])
+
+
+def resolve_pending_command_approval(approval_id, decision, chat_id=None):
+    with pending_command_approvals_lock:
+        if approval_id:
+            approval = pending_command_approvals.get(approval_id)
+            if approval is not None and chat_id is not None and approval["chat_id"] != chat_id:
+                return None
+        else:
+            approval = find_latest_pending_command_approval(chat_id)
+        if approval is None:
+            return None
+        approval["decision"] = decision
+        approval["event"].set()
+        return approval
+
+
+def request_telegram_command_approval(message, loop, command):
+    approval = create_pending_command_approval(command, message.chat_id)
+    asyncio.run_coroutine_threadsafe(
+        reply_text_with_retries(
+            message,
+            (
+                "Approval required for command:\n"
+                f"{command}\n\n"
+                "/approve\n"
+                "/deny"
+            ),
+        ),
+        loop,
+    )
+
+    approved = approval["event"].wait(COMMAND_APPROVAL_TIMEOUT_SECONDS)
+    with pending_command_approvals_lock:
+        pending_command_approvals.pop(approval["id"], None)
+
+    if not approved:
+        return "timed_out"
+    return approval["decision"]
 
 
 def build_cli_help_text():
@@ -1188,8 +1272,14 @@ async def handle_message(update: Update, context) -> None:
             reply_text_with_retries(update.message, progress_text), loop
         )
 
+    def approval_callback(command):
+        return request_telegram_command_approval(update.message, loop, command)
+
     response_text = await loop.run_in_executor(
-        None, lambda: run_agent(session_key, message_text, agent, progress_callback)
+        None,
+        lambda: run_agent(
+            session_key, message_text, agent, progress_callback, approval_callback
+        ),
     )
     append_conversation_archive(
         "gateway:telegram", session_key, original_text, agent["name"], response_text
@@ -1212,6 +1302,33 @@ async def handle_help(update: Update, context) -> None:
         return
 
     await reply_long_text(update.message, build_gateway_help_text())
+
+
+async def handle_approval_decision(update: Update, decision) -> None:
+    if not is_owner(update) or update.message is None or update.effective_chat is None:
+        return
+
+    parts = update.message.text.split(maxsplit=1)
+    approval_id = parts[1] if len(parts) > 1 else None
+
+    approval = resolve_pending_command_approval(
+        approval_id, decision, update.effective_chat.id
+    )
+    if approval is None:
+        await reply_text_with_retries(update.message, "Approval request not found.")
+        return
+
+    await reply_text_with_retries(
+        update.message, f"Command approval {decision}: {approval['id']}"
+    )
+
+
+async def handle_approve(update: Update, context) -> None:
+    await handle_approval_decision(update, "approved")
+
+
+async def handle_deny(update: Update, context) -> None:
+    await handle_approval_decision(update, "denied")
 
 
 async def handle_memory(update: Update, context) -> None:
@@ -1283,10 +1400,17 @@ async def handle_skill(update: Update, context) -> None:
             reply_text_with_retries(update.message, progress_text), loop
         )
 
+    def approval_callback(command):
+        return request_telegram_command_approval(update.message, loop, command)
+
     result = await loop.run_in_executor(
         None,
         lambda: run_skill(
-            skill_name, user_text, str(update.effective_user.id), progress_callback
+            skill_name,
+            user_text,
+            str(update.effective_user.id),
+            progress_callback,
+            approval_callback,
         ),
     )
     if result is None:
@@ -1455,9 +1579,16 @@ def run_cli():
 def run_gateway():
     ensure_workspace()
     setup_heartbeats()
-    app = Application.builder().token(os.environ["TELEGRAM_BOT_TOKEN"]).build()
+    app = (
+        Application.builder()
+        .token(os.environ["TELEGRAM_BOT_TOKEN"])
+        .concurrent_updates(True)
+        .build()
+    )
     app.add_handler(CommandHandler("start", handle_start))
     app.add_handler(CommandHandler("help", handle_help))
+    app.add_handler(CommandHandler("approve", handle_approve))
+    app.add_handler(CommandHandler("deny", handle_deny))
     app.add_handler(CommandHandler("memory", handle_memory))
     app.add_handler(CommandHandler("research", handle_message))
     app.add_handler(CommandHandler("sessions", handle_sessions))
