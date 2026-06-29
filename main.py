@@ -13,7 +13,7 @@ from html.parser import HTMLParser
 from urllib.parse import urlparse
 import anthropic
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from telegram import Update
 from telegram.constants import ChatAction
@@ -1283,9 +1283,10 @@ CRON_JOB_FIELDS = [
     "enabled",
     "next_run",
     "last_run",
+    "last_error",
 ]
 CRON_JOB_REQUIRED_STRINGS = ["id", "name", "schedule", "message", "channel"]
-CRON_JOB_OPTIONAL_STRINGS = ["chat_id", "next_run", "last_run"]
+CRON_JOB_OPTIONAL_STRINGS = ["chat_id", "next_run", "last_run", "last_error"]
 
 
 def normalize_cron_required_string(record, field, index):
@@ -1354,10 +1355,13 @@ def format_cron_job_summary(job):
     state = "enabled" if job["enabled"] else "disabled"
     next_run = job["next_run"] or "none"
     last_run = job["last_run"] or "never"
-    return (
+    summary = (
         f"{job['id']} | {state} | {job['schedule']} | {job['channel']} | "
         f"next_run: {next_run} | last_run: {last_run} | {job['name']}"
     )
+    if job["last_error"]:
+        summary += f" | error: {job['last_error']}"
+    return summary
 
 
 def list_cron_jobs():
@@ -1403,6 +1407,21 @@ def validate_cron_schedule(schedule_text):
         return schedule_text
 
     if len(schedule_text.split()) == 5:
+        cron_fields = schedule_text.split()
+        ranges = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 6)]
+        for expression, (minimum, maximum) in zip(cron_fields, ranges):
+            for part in expression.split(","):
+                if part == "*":
+                    continue
+                if part.startswith("*/"):
+                    if not part[2:].isdigit() or int(part[2:]) < 1:
+                        raise ValueError("cron step values must be positive integers.")
+                    continue
+                if not part.isdigit():
+                    raise ValueError("cron fields support only *, */N, numbers, and commas.")
+                value = int(part)
+                if value < minimum or value > maximum:
+                    raise ValueError("cron field value is out of range.")
         return schedule_text
 
     raise ValueError("schedule must be 'at HH:MM', 'every N minutes', or five-field cron.")
@@ -1490,6 +1509,162 @@ def run_cron_tool(tool_input):
         return f"Cron job file error: {exc}"
 
     return "Cron job error: action must be add, list, or remove."
+
+
+cron_service_lock = threading.Lock()
+
+
+def cron_now():
+    return datetime.now(ZoneInfo(LOCAL_TIMEZONE)).replace(second=0, microsecond=0)
+
+
+def format_cron_datetime(value):
+    return value.isoformat()
+
+
+def parse_cron_datetime(value):
+    if not value:
+        return None
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=ZoneInfo(LOCAL_TIMEZONE))
+    return parsed
+
+
+def compute_at_next_run(schedule_text, now):
+    time_text = schedule_text.removeprefix("at ").strip()
+    hour, minute = [int(part) for part in time_text.split(":")]
+    candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if candidate <= now:
+        candidate += timedelta(days=1)
+    return candidate
+
+
+def compute_every_delta(schedule_text):
+    _, count_text, unit = schedule_text.split()
+    count = int(count_text)
+    if unit in {"minute", "minutes"}:
+        return timedelta(minutes=count)
+    if unit in {"hour", "hours"}:
+        return timedelta(hours=count)
+    return timedelta(days=count)
+
+
+def compute_every_next_run(job, now):
+    delta = compute_every_delta(job["schedule"])
+    base = parse_cron_datetime(job["last_run"]) or now
+    candidate = base + delta
+    while candidate <= now:
+        candidate += delta
+    return candidate
+
+
+def cron_field_matches(value, expression, minimum, maximum):
+    if expression == "*":
+        return True
+
+    for part in expression.split(","):
+        if part.startswith("*/"):
+            step = int(part[2:])
+            if step < 1:
+                return False
+            if (value - minimum) % step == 0:
+                return True
+            continue
+
+        expected = int(part)
+        if expected < minimum or expected > maximum:
+            return False
+        if value == expected:
+            return True
+
+    return False
+
+
+def cron_expression_matches(candidate, schedule_text):
+    minute, hour, day, month, weekday = schedule_text.split()
+    return (
+        cron_field_matches(candidate.minute, minute, 0, 59)
+        and cron_field_matches(candidate.hour, hour, 0, 23)
+        and cron_field_matches(candidate.day, day, 1, 31)
+        and cron_field_matches(candidate.month, month, 1, 12)
+        and cron_field_matches(candidate.weekday(), weekday, 0, 6)
+    )
+
+
+def compute_cron_expression_next_run(schedule_text, now):
+    candidate = now + timedelta(minutes=1)
+    for _ in range(366 * 24 * 60):
+        if cron_expression_matches(candidate, schedule_text):
+            return candidate
+        candidate += timedelta(minutes=1)
+    raise ValueError("cron expression did not match within one year.")
+
+
+def compute_cron_next_run(job, now=None):
+    now = now or cron_now()
+    schedule_text = validate_cron_schedule(job["schedule"])
+    if schedule_text.startswith("at "):
+        return compute_at_next_run(schedule_text, now)
+    if schedule_text.startswith("every "):
+        return compute_every_next_run(job, now)
+    return compute_cron_expression_next_run(schedule_text, now)
+
+
+def run_due_cron_jobs(now=None):
+    now = now or cron_now()
+    if not cron_service_lock.acquire(blocking=False):
+        return "Cron service skipped: already running."
+
+    try:
+        try:
+            jobs = load_cron_jobs()
+        except json.JSONDecodeError as exc:
+            return f"Cron job file error: jobs.json is invalid JSON at line {exc.lineno}, column {exc.colno}."
+        except ValueError as exc:
+            return f"Cron job file error: {exc}"
+
+        changed = False
+        for job in jobs:
+            if not job["enabled"]:
+                continue
+
+            attempted = False
+            try:
+                next_run = parse_cron_datetime(job["next_run"])
+                if next_run is None:
+                    job["next_run"] = format_cron_datetime(compute_cron_next_run(job, now))
+                    job["last_error"] = None
+                    changed = True
+                    continue
+
+                if next_run > now:
+                    continue
+
+                upcoming_run = compute_cron_next_run(job, now)
+                attempted = True
+                response_text = run_agent(f"cron:{job['id']}", job["message"], AGENTS["main"])
+                print(f"\n⏰ Cron job {job['id']}")
+                print(f"🤖 {response_text}\n")
+                job["last_run"] = format_cron_datetime(now)
+                job["next_run"] = format_cron_datetime(upcoming_run)
+                job["last_error"] = None
+                changed = True
+            except Exception as exc:
+                job["last_error"] = str(exc)
+                if attempted:
+                    job["last_run"] = format_cron_datetime(now)
+                try:
+                    job["next_run"] = format_cron_datetime(compute_cron_next_run(job, now))
+                except Exception:
+                    pass
+                changed = True
+
+        if changed:
+            save_cron_jobs(jobs)
+        return "Cron service scan complete."
+    finally:
+        cron_service_lock.release()
 
 
 def get_heartbeat_path():
@@ -1682,6 +1857,7 @@ def setup_heartbeats():
     def scheduler_loop():
         while True:
             schedule.run_pending()
+            run_due_cron_jobs()
             time.sleep(60)
 
     threading.Thread(target=scheduler_loop, daemon=True).start()
