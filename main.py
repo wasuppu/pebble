@@ -180,13 +180,21 @@ def first_markdown_paragraph(content):
     return " ".join(lines)
 
 
-def extract_skill_description(content):
+def extract_frontmatter_field(content, field_name):
     for line in content.splitlines():
         stripped = line.strip()
-        if stripped.startswith("description:"):
-            description = stripped.split(":", 1)[1].strip().strip("\"'")
-            if description:
-                return description
+        if stripped.startswith(f"{field_name}:"):
+            value = stripped.split(":", 1)[1].strip().strip("\"'")
+            if value:
+                return value
+
+    return ""
+
+
+def extract_skill_description(content):
+    description = extract_frontmatter_field(content, "description")
+    if description:
+        return description
 
     return first_markdown_paragraph(content)
 
@@ -214,16 +222,42 @@ def discover_skills():
         except UnicodeDecodeError:
             continue
 
+        name = extract_frontmatter_field(content, "name") or entry.name
         description = truncate_skill_description(extract_skill_description(content))
         skills.append(
             {
-                "name": entry.name,
+                "name": name,
+                "directory": entry.name,
                 "path": os.path.relpath(skill_path, WORKSPACE),
                 "description": description or "No description provided.",
             }
         )
 
     return skills
+
+
+def list_skills():
+    skills = discover_skills()
+    if not skills:
+        return "No skills installed."
+
+    lines = []
+    for skill in skills:
+        lines.append(f"{skill['name']} | {skill['path']} | {skill['description']}")
+    return "\n".join(lines)
+
+
+def find_skill(skill_name):
+    for skill in discover_skills():
+        if skill["name"] == skill_name:
+            return skill
+    return None
+
+
+def read_skill_content(skill):
+    path = os.path.join(WORKSPACE, skill["path"])
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
 
 
 def build_skills_context():
@@ -239,6 +273,25 @@ def build_skills_context():
     for skill in skills:
         lines.append(f"- {skill['name']} ({skill['path']}): {skill['description']}")
     return "\n".join(lines)
+
+
+def build_skill_agent(skill, skill_content):
+    return {
+        "name": "Pebble",
+        "soul": (
+            f"{AGENTS['main']['soul']}\n\n"
+            "## Active skill\n"
+            f"Use the following installed local skill: {skill['name']}.\n"
+            "Follow its SKILL.md instructions for this turn. "
+            "Do not search for or install remote skills. "
+            "If the skill instructions explicitly require running a script, "
+            "use the existing run_command tool and its approval flow.\n\n"
+            "```markdown\n"
+            f"{skill_content}\n"
+            "```"
+        ),
+        "session_prefix": f"skill:{skill['name']}",
+    }
 
 
 def build_agent_system_prompt(agent):
@@ -670,6 +723,18 @@ def run_agent(session_key, user_text, agent):
         return "(max turns reached)"
 
 
+def run_skill(skill_name, user_text, peer_id):
+    skill = find_skill(skill_name)
+    if skill is None:
+        return None
+
+    skill_content = read_skill_content(skill)
+    skill_agent = build_skill_agent(skill, skill_content)
+    session_key = f"{skill_agent['session_prefix']}:{peer_id}"
+    response_text = run_agent(session_key, user_text, skill_agent)
+    return skill, session_key, response_text
+
+
 def split_telegram_message(text):
     for i in range(0, len(text), TELEGRAM_MAX_LENGTH):
         yield text[i : i + TELEGRAM_MAX_LENGTH]
@@ -711,6 +776,8 @@ Commands:
   /sessions            List local sessions
   /heartbeat           Show heartbeat status
   /trigger             Run heartbeat now
+  /skills              List installed skills
+  /skill <name> [text] Use an installed skill
   /quit, /exit, /q     Exit CLI
   /memory <query>      Search local memory
   /research <query>    Ask the research agent"""
@@ -727,6 +794,8 @@ Commands:
   /sessions            List local sessions
   /heartbeat           Show heartbeat status
   /trigger             Run heartbeat now
+  /skills              List installed skills
+  /skill <name> [text] Use an installed skill
   /memory <query>      Search local memory
   /research <query>    Ask the research agent"""
 
@@ -951,6 +1020,40 @@ async def handle_sessions(update: Update, context) -> None:
     await reply_long_text(update.message, list_sessions())
 
 
+async def handle_skills(update: Update, context) -> None:
+    if not is_owner(update) or update.message is None:
+        return
+
+    await reply_long_text(update.message, list_skills())
+
+
+async def handle_skill(update: Update, context) -> None:
+    if not is_owner(update) or update.effective_user is None or update.message is None:
+        return
+
+    parts = update.message.text.split(maxsplit=2)
+    if len(parts) == 1:
+        await reply_text_with_retries(update.message, "Usage: /skill <name> [text]")
+        return
+
+    skill_name = parts[1]
+    user_text = parts[2] if len(parts) > 2 else ""
+    result = run_skill(skill_name, user_text, str(update.effective_user.id))
+    if result is None:
+        await reply_text_with_retries(update.message, "Skill not found.")
+        return
+
+    skill, session_key, response_text = result
+    append_conversation_archive(
+        "gateway:telegram",
+        session_key,
+        update.message.text,
+        skill["name"],
+        response_text,
+    )
+    await reply_long_text(update.message, response_text)
+
+
 async def handle_heartbeat(update: Update, context) -> None:
     if not is_owner(update) or update.message is None:
         return
@@ -1006,7 +1109,8 @@ def run_cli():
     print(f"  Workspace: {WORKSPACE}")
     print(
         "  Commands: /help, /sessions, /new, /clear, /heartbeat, "
-        "/trigger, /quit, /memory <query>, /research <query>"
+        "/trigger, /skills, /skill <name> [text], /quit, /memory <query>, "
+        "/research <query>"
     )
 
     while True:
@@ -1029,6 +1133,27 @@ def run_cli():
             continue
         if user_input.lower() == "/sessions":
             print(list_sessions())
+            continue
+        if user_input.lower() == "/skills":
+            print(list_skills())
+            continue
+        if user_input.lower() == "/skill":
+            print("Usage: /skill <name> [text]")
+            continue
+        if user_input.lower().startswith("/skill "):
+            parts = user_input.split(maxsplit=2)
+            skill_name = parts[1]
+            skill_input = parts[2] if len(parts) > 2 else ""
+            result = run_skill(skill_name, skill_input, "repl")
+            if result is None:
+                print("Skill not found.")
+                continue
+
+            skill, skill_session_key, response_text = result
+            append_conversation_archive(
+                "cli", skill_session_key, user_input, skill["name"], response_text
+            )
+            print(f"🤖 {response_text}")
             continue
         if user_input.lower() == "/heartbeat":
             print(build_heartbeat_status_text())
@@ -1070,6 +1195,8 @@ def run_gateway():
     app.add_handler(CommandHandler("memory", handle_memory))
     app.add_handler(CommandHandler("research", handle_message))
     app.add_handler(CommandHandler("sessions", handle_sessions))
+    app.add_handler(CommandHandler("skills", handle_skills))
+    app.add_handler(CommandHandler("skill", handle_skill))
     app.add_handler(CommandHandler("heartbeat", handle_heartbeat))
     app.add_handler(CommandHandler("trigger", handle_trigger))
     app.add_handler(CommandHandler("new", handle_new))
